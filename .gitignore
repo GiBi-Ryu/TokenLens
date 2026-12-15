@@ -8,3 +8,4 @@ build/
 .env.*
 !.env.example
 .DS_Store
+_design_ref
