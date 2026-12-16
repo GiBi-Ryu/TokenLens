@@ -11,7 +11,8 @@
     "jsx": "react-jsx",
     "useDefineForClassFields": true,
     "noEmit": true,
-    "resolveJsonModule": true
+    "resolveJsonModule": true,
+    "allowImportingTsExtensions": true
   },
   "include": [
     "src",

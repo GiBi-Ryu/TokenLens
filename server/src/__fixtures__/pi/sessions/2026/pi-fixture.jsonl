@@ -1,0 +1,3 @@
+{"type":"session","id":"pi-session-1","timestamp":"2026-01-01T10:00:00.000Z","cwd":"/demo/pi"}
+{"type":"message","id":"pi-msg-1","timestamp":"2026-01-01T10:00:00.000Z","message":{"role":"user","content":"hello pi","timestamp":1767254400000}}
+{"type":"message","id":"pi-msg-2","timestamp":"2026-01-01T10:01:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"hi from pi"}],"model":"gpt-5","provider":"openai","timestamp":1767254460000,"usage":{"input":100,"output":50,"cacheRead":10,"cacheWrite":5,"reasoning":0,"totalTokens":165,"cost":{"total":0.002}}}}

@@ -1,5 +1,4 @@
-import type { AgentName } from "@tokenlens/shared";
-import { AGENT_COLORS, AGENT_LABELS } from "../lib/data";
+import { AGENT_COLORS, AGENT_LABELS, agentColor } from "../lib/data";
 
 export function LogoMark({ className = "h-4 w-4" }: { className?: string }) {
   return (
@@ -12,21 +11,21 @@ export function LogoMark({ className = "h-4 w-4" }: { className?: string }) {
 }
 
 /** 6px agent dot — always rendered inside a neutral bordered pill by its parents. */
-export function AgentDot({ agent, className = "" }: { agent: AgentName; className?: string }) {
+export function AgentDot({ agent, className = "" }: { agent: string; className?: string }) {
   return (
     <span
       className={`inline-block h-[6px] w-[6px] shrink-0 rounded-full ${className}`}
-      style={{ backgroundColor: AGENT_COLORS[agent] }}
+      style={{ backgroundColor: AGENT_COLORS[agent] ?? agentColor(agent) }}
       aria-hidden="true"
     />
   );
 }
 
-export function AgentPill({ agent, long = true }: { agent: AgentName; long?: boolean }) {
+export function AgentPill({ agent, long = true }: { agent: string; long?: boolean }) {
   return (
     <span className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-line bg-card px-2 py-0.5 text-[12px] leading-4 text-primary-text">
       <AgentDot agent={agent} />
-      <span>{long ? AGENT_LABELS[agent] : agent}</span>
+      <span>{long ? (AGENT_LABELS[agent] ?? agent) : agent}</span>
     </span>
   );
 }

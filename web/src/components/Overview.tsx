@@ -12,7 +12,12 @@ import {
 import type { AgentSession } from "@tokenlens/shared";
 import {
   AGENT_SHORT_LABELS,
+  getTimeSeriesBuckets,
   hasContextSpike,
+  inferProviderLabel,
+  type AgentRegistryEntry,
+  type AccountingFilter,
+  type GranularityFilter,
   type ComputedOverviewStats,
 } from "../lib/data";
 import {
@@ -48,6 +53,14 @@ interface OverviewProps {
   /** "Now" anchor for relative times (latest session update in the pool). */
   anchorIso: string;
   onOpenSession: (sessionId: string) => void;
+  agents?: AgentRegistryEntry[];
+  onOpenAgents?: () => void;
+  modelFilter?: string;
+  onModelFilterChange?: (v: string) => void;
+  providerFilter?: string;
+  onProviderFilterChange?: (v: string) => void;
+  accountingFilter?: AccountingFilter;
+  onAccountingFilterChange?: (v: AccountingFilter) => void;
 }
 
 function KpiCard({
@@ -124,11 +137,13 @@ function ModelTooltip({
   );
 }
 
-export function Overview({ stats, sessions, anchorIso, onOpenSession }: OverviewProps) {
+export function Overview({ stats, sessions, anchorIso, onOpenSession, agents, onOpenAgents, modelFilter = "all", onModelFilterChange, providerFilter = "all", onProviderFilterChange, accountingFilter = "all", onAccountingFilterChange }: OverviewProps) {
   const [sortBy, setSortBy] = useState<SortMode>("newest");
   const [sortOpen, setSortOpen] = useState(false);
   const [chartMode, setChartMode] = useState<ChartMode>("tokens");
   const [hoverDay, setHoverDay] = useState<number | null>(null);
+  const [granularity, setGranularity] = useState<GranularityFilter>("day");
+  const [breakdownTab, setBreakdownTab] = useState<"model" | "agent" | "provider">("model");
   const sortRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -179,21 +194,64 @@ export function Overview({ stats, sessions, anchorIso, onOpenSession }: Overview
     [stats.byModelBreakdown, chartMode],
   );
 
+  const activity = useMemo(
+    () => (granularity === "day" ? stats.dailyActivity : getTimeSeriesBuckets(sessions, granularity).map((b) => ({ date: b.date, tokens: b.tokens, sessions: b.sessions }))),
+    [granularity, sessions, stats.dailyActivity],
+  );
+  const breakdownRows = useMemo(() => {
+    if (breakdownTab === "model") return chartData;
+    const groups = new Map<string, { model: string; agent: AgentSession["agent"]; label: string; tokens: number; costUsd: number; input: number; cacheRead: number; output: number; reasoning: number; inputCost: number; cacheCost: number; outputCost: number; reasoningCost: number; sessions: number; agentLabel: string }>();
+    for (const s of sessions) {
+      const key = breakdownTab === "agent" ? s.agent : (s.provider ?? inferProviderLabel(s.primaryModel) ?? "unknown");
+      const label = breakdownTab === "agent" ? (AGENT_SHORT_LABELS[s.agent] ?? s.agent) : key;
+      const row = groups.get(key) ?? { model: label, agent: s.agent, label, tokens: 0, costUsd: 0, input: 0, cacheRead: 0, output: 0, reasoning: 0, inputCost: 0, cacheCost: 0, outputCost: 0, reasoningCost: 0, sessions: 0, agentLabel: label };
+      const t = s.totalTokens;
+      row.tokens += t.total; row.costUsd += s.estimatedCostUsd; row.input += t.input; row.cacheRead += t.cacheRead + t.cacheWrite; row.output += t.output; row.reasoning += t.reasoning; row.sessions += 1;
+      if (t.total > 0) { row.inputCost += s.estimatedCostUsd * (t.input / t.total); row.cacheCost += s.estimatedCostUsd * ((t.cacheRead + t.cacheWrite) / t.total); row.outputCost += s.estimatedCostUsd * (t.output / t.total); row.reasoningCost += s.estimatedCostUsd * (t.reasoning / t.total); }
+      groups.set(key, row);
+    }
+    return [...groups.values()].sort((a, b) => (chartMode === "tokens" ? b.tokens - a.tokens : b.costUsd - a.costUsd));
+  }, [breakdownTab, chartData, chartMode, sessions]);
+  const modelOptions = useMemo(() => [...new Set(sessions.map((s) => s.primaryModel).filter(Boolean))].sort(), [sessions]);
+  const providerOptions = useMemo(() => [...new Set(sessions.map((s) => s.provider ?? inferProviderLabel(s.primaryModel)).filter(Boolean))].sort() as string[], [sessions]);
+  const detectedNoUsage = useMemo(() => (agents ?? []).filter((a) => a.status === "detected-no-usage").slice(0, 6), [agents]);
+
   const sortLabel = SORT_OPTIONS.find((o) => o.value === sortBy)?.label ?? "Newest first";
 
   return (
     <main className="mx-auto w-full max-w-[1440px] space-y-4 px-4 py-6 sm:px-6">
+      {/* Filter bar: Model / Provider / Accounting (Agent + Date Range live in Navbar) */}
+      {(onModelFilterChange || onProviderFilterChange || onAccountingFilterChange) && (
+        <section className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-well px-3 py-2" aria-label="Overview filters">
+          <span className="text-[11px] font-medium uppercase tracking-[0.06em] text-muted-text">Model</span>
+          <select aria-label="Filter by model" value={modelFilter} onChange={(e) => onModelFilterChange?.(e.target.value)} className="h-8 rounded-lg border border-line bg-card px-2 text-[12px] text-primary-text">
+            <option value="all">All models</option>
+            {modelOptions.map((m) => <option key={m} value={m}>{m}</option>)}
+          </select>
+          <span className="text-[11px] font-medium uppercase tracking-[0.06em] text-muted-text">Provider</span>
+          <select aria-label="Filter by provider" value={providerFilter} onChange={(e) => onProviderFilterChange?.(e.target.value)} className="h-8 rounded-lg border border-line bg-card px-2 text-[12px] text-primary-text">
+            <option value="all">All providers</option>
+            {providerOptions.map((p) => <option key={p} value={p}>{p}</option>)}
+          </select>
+          <span className="text-[11px] font-medium uppercase tracking-[0.06em] text-muted-text">Accounting</span>
+          <select aria-label="Filter by accounting type" value={accountingFilter} onChange={(e) => onAccountingFilterChange?.(e.target.value as AccountingFilter)} className="h-8 rounded-lg border border-line bg-card px-2 text-[12px] text-primary-text">
+            <option value="all">All</option>
+            <option value="provider-reported">Provider-Reported</option>
+            <option value="locally-estimated">Estimated</option>
+          </select>
+        </section>
+      )}
       {/* KPI strip */}
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4" aria-label="Key metrics">
         <KpiCard
           label="Total Tokens"
-          sub={`${formatCompact(stats.inputSideTokens)} input · ${formatCompact(stats.outputSideTokens)} output`}
+          sub={`${formatCompact(stats.inputTokens)} input · ${formatCompact(stats.outputTokens)} output · ${formatCompact(stats.reasoningTokens)} reasoning`}
         >
           {formatNumber(stats.totalTokens)}
         </KpiCard>
         <KpiCard
           label="Cache Hit Rate"
-          sub={`${formatCompact(stats.cacheReadTokens)} cached tokens reused`}
+          sub={`${formatCompact(stats.cacheReadTokens)} read · ${formatCompact(stats.cacheWriteTokens)} written`}
         >
           <span className="flex flex-wrap items-center gap-2">
             {formatPercent(stats.cacheHitRate)}
@@ -218,7 +276,14 @@ export function Overview({ stats, sessions, anchorIso, onOpenSession }: Overview
         {/* Heatmap */}
         <div className="relative flex min-h-[300px] flex-col justify-between rounded-lg border border-line bg-card p-5">
           <div className="flex items-center justify-between gap-3">
-            <h2 className="text-[15px] font-medium text-primary-text">Daily Token Activity</h2>
+            <div className="flex items-center gap-2">
+              <h2 className="text-[15px] font-medium text-primary-text">{granularity === "day" ? "Daily" : granularity === "week" ? "Weekly" : "Monthly"} Token Activity</h2>
+              <div className="flex items-center gap-0.5 rounded-lg border border-line bg-well p-0.5" role="group" aria-label="Time granularity">
+                {(["day", "week", "month"] as GranularityFilter[]).map((g) => (
+                  <button key={g} type="button" onClick={() => setGranularity(g)} aria-pressed={granularity === g} className={`rounded px-2 py-0.5 text-[12px] capitalize ${granularity === g ? "bg-hover font-medium text-primary-text" : "text-secondary-text hover:text-primary-text"}`}>{g}</button>
+                ))}
+              </div>
+            </div>
             <div className="flex items-center gap-1.5 text-[12px] text-muted-text">
               <span>Less</span>
               <div className="flex items-center gap-1" aria-hidden="true">
@@ -243,7 +308,7 @@ export function Overview({ stats, sessions, anchorIso, onOpenSession }: Overview
               role="grid"
               aria-label="Daily token activity heatmap"
             >
-              {stats.dailyActivity.map((day, index) => {
+              {activity.map((day, index) => {
                 const isActive = index === (hoverDay ?? peakDayIndex);
                 return (
                   <button
@@ -277,7 +342,7 @@ export function Overview({ stats, sessions, anchorIso, onOpenSession }: Overview
 
           <div className="flex items-center justify-between border-t border-line pt-2 font-mono text-[11px] leading-4 text-muted-text tabular-nums">
             <span>{firstDay ? formatDateLabel(firstDay.date) : ""}</span>
-            <span>{stats.dailyActivity.length}-day rolling window</span>
+            <span>{activity.length} {granularity} bucket{activity.length === 1 ? "" : "s"}</span>
             <span>{lastDay ? formatDateLabel(lastDay.date) : ""}</span>
           </div>
         </div>
@@ -285,7 +350,14 @@ export function Overview({ stats, sessions, anchorIso, onOpenSession }: Overview
         {/* Usage by model (Recharts) */}
         <div className="relative flex min-h-[300px] flex-col justify-between rounded-lg border border-line bg-card p-5">
           <div className="flex items-center justify-between gap-3">
-            <h2 className="text-[15px] font-medium text-primary-text">Usage by Model &amp; Agent</h2>
+            <div className="flex items-center gap-2">
+              <h2 className="text-[15px] font-medium text-primary-text">Usage by {breakdownTab === "model" ? "Model" : breakdownTab === "agent" ? "Agent" : "Provider"}</h2>
+              <div className="flex items-center gap-0.5 rounded-lg border border-line bg-well p-0.5" role="group" aria-label="Breakdown dimension">
+                {(["agent", "model", "provider"] as const).map((t) => (
+                  <button key={t} type="button" onClick={() => setBreakdownTab(t)} aria-pressed={breakdownTab === t} className={`rounded px-2 py-0.5 text-[12px] capitalize ${breakdownTab === t ? "bg-hover font-medium text-primary-text" : "text-secondary-text hover:text-primary-text"}`}>{t}</button>
+                ))}
+              </div>
+            </div>
             <div className="flex items-center gap-0.5 rounded-lg border border-line bg-well p-0.5" role="group" aria-label="Chart metric">
               {(
                 [
@@ -310,15 +382,15 @@ export function Overview({ stats, sessions, anchorIso, onOpenSession }: Overview
             </div>
           </div>
 
-          {chartData.length > 0 ? (
+          {breakdownRows.length > 0 ? (
             <div className="my-auto w-full pt-2">
               <div className="mb-2 space-y-1 px-0.5">
-                {chartData.slice(0, 6).map((row) => (
+                {breakdownRows.slice(0, 6).map((row) => (
                   <div key={row.label} className="flex items-center justify-between gap-3 text-[12px] leading-4">
                     <span className="flex min-w-0 items-center gap-2 text-primary-text">
                       <AgentDot agent={row.agent} />
                       <span className="truncate">
-                        {row.model} <span className="text-muted-text">· {AGENT_SHORT_LABELS[row.agent]}</span>
+                        {breakdownTab === "agent" ? row.label : breakdownTab === "provider" ? row.model : <>{row.model} <span className="text-muted-text">· {AGENT_SHORT_LABELS[row.agent]}</span></>}
                       </span>
                     </span>
                     <span className="shrink-0 font-mono text-[11px] text-secondary-text tabular-nums">
@@ -329,7 +401,7 @@ export function Overview({ stats, sessions, anchorIso, onOpenSession }: Overview
               </div>
               <ResponsiveContainer width="100%" height={168}>
                 <BarChart
-                  data={chartData}
+                  data={breakdownRows}
                   layout="vertical"
                   margin={{ top: 0, right: 8, bottom: 0, left: 0 }}
                   barCategoryGap="28%"
@@ -392,6 +464,37 @@ export function Overview({ stats, sessions, anchorIso, onOpenSession }: Overview
               </span>
             ))}
           </div>
+        </div>
+      </section>
+
+      {/* Detected agents strip */}
+      <section className="rounded-lg border border-line bg-card p-5" aria-label="Detected agents">
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="text-[15px] font-medium text-primary-text">Detected Agents</h2>
+          {onOpenAgents && (
+            <button type="button" onClick={() => onOpenAgents()} className="rounded-lg border border-line bg-well px-2.5 py-1 text-[12px] text-secondary-text transition-colors duration-150 hover:bg-hover hover:text-primary-text">
+              View all 53 agents
+            </button>
+          )}
+        </div>
+        <div className="mt-3 flex flex-wrap gap-2">
+          {stats.byAgentBreakdown.slice(0, 5).map((a) => (
+            <span key={a.agent} className="inline-flex items-center gap-1.5 rounded-md border border-line bg-well px-2 py-1 text-[12px] text-primary-text">
+              <AgentDot agent={a.agent} />
+              <span>{AGENT_SHORT_LABELS[a.agent] ?? a.name}</span>
+              <span className="font-mono text-[11px] text-muted-text tabular-nums">{formatCompact(a.tokens)} tok</span>
+            </span>
+          ))}
+          {detectedNoUsage.map((a) => (
+            <span key={a.id} title={a.reason ?? "Installed locally; usage unavailable"} className="inline-flex items-center gap-1.5 rounded-md border border-line bg-well px-2 py-1 text-[12px] text-secondary-text">
+              <AgentDot agent={a.id} />
+              <span>{a.name}</span>
+              <span className="text-[11px] text-muted-text">usage unavailable</span>
+            </span>
+          ))}
+          {stats.byAgentBreakdown.length === 0 && detectedNoUsage.length === 0 && (
+            <span className="text-[12px] text-muted-text">No agents detected yet. Run a coding agent locally, then refresh.</span>
+          )}
         </div>
       </section>
 

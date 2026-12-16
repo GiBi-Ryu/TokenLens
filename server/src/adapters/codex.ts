@@ -158,6 +158,7 @@ function parseCodexFile(filePath: string): AgentSession | null {
   const toolCallById = new Map<string, ToolCall>();
   let draft: CodexDraft | null = null;
   let generated = 0;
+  let prevTotalUsage: ReturnType<typeof mapCodexUsage> | undefined;
 
   const noteModel = (model: string): void => {
     if (!model) return;
@@ -241,7 +242,26 @@ function parseCodexFile(filePath: string): AgentSession | null {
       if (eventType === "token_count") {
         if (!hasRecords) {
           const info = asRecord(payload.info) ?? {};
-          addUsage(info.last_token_usage, currentModel, timestamp);
+          const last = asRecord(info.last_token_usage);
+          if (last && Object.keys(last).length > 0) {
+            addUsage(info.last_token_usage, currentModel, timestamp);
+            prevTotalUsage = mapCodexUsage(info.total_token_usage) ?? prevTotalUsage;
+          } else if (info.total_token_usage) {
+            const total = mapCodexUsage(info.total_token_usage);
+            if (total) {
+              const diff = prevTotalUsage ? {
+                input_tokens: Math.max(0, (total.input + total.cacheRead) - (prevTotalUsage.input + prevTotalUsage.cacheRead)),
+                output_tokens: Math.max(0, (total.output + total.reasoning) - (prevTotalUsage.output + prevTotalUsage.reasoning)),
+                reasoning_output_tokens: Math.max(0, total.reasoning - prevTotalUsage.reasoning),
+                cached_input_tokens: Math.max(0, total.cacheRead - prevTotalUsage.cacheRead),
+                cache_write_input_tokens: Math.max(0, total.cacheWrite - prevTotalUsage.cacheWrite),
+              } : null;
+              if (diff && (diff.input_tokens + diff.output_tokens + diff.cached_input_tokens + diff.cache_write_input_tokens) > 0) {
+                addUsage(diff, currentModel, timestamp);
+              }
+              prevTotalUsage = total;
+            }
+          }
         }
         continue;
       }
@@ -356,7 +376,7 @@ function parseCodexFile(filePath: string): AgentSession | null {
 
   return {
     id: sessionId || uuidInName || fileBase.replace(/\.jsonl$/i, "") || "codex-session",
-    agent: "codex",
+    agent: "codex-cli",
     title: titleFromFirstUser(messages),
     projectPath: cwd || toForwardSlashes(join(filePath, "..")),
     startedAt: firstTimestamp ?? messages[0]?.timestamp ?? new Date(0).toISOString(),
@@ -390,3 +410,44 @@ export function listCodexSessions(options: CodexListOptions = {}): AgentSession[
 }
 export const getCodexSessions = listCodexSessions;
 export const loadCodexSessions = listCodexSessions;
+
+// --- AgentAdapter conformance (CLI + Desktop share ~/.codex; desktop distinguished by metadata/path hint) ---
+import type { AgentAdapter, AdapterScanResult, DiscoveryContext } from "./types.ts";
+import { usageFromSessions, cursorsForFiles, collectFiles as _collect2 } from "./shared.ts";
+import { canonicalPathKey as _ck2 } from "../platform/paths.ts";
+function ctxOptsC(ctx: DiscoveryContext): CodexListOptions { return { homeDir: ctx.homedir, env: ctx.env, usersRootDir: ctx.wslUsersRoot } as CodexListOptions; }
+function makeCodexAdapter(id: "codex-cli" | "codex-desktop"): AgentAdapter {
+  return {
+    id, name: id === "codex-cli" ? "OpenAI Codex CLI" : "OpenAI Codex Desktop", adapterKey: "codex-jsonl", capability: "full-replay-and-tokens",
+    async detect(ctx) {
+      const dirs = discoverCodexDirs(ctxOptsC(ctx));
+      const existing = dirs.filter((d) => isExistingDir(d) || isExistingFile(d));
+      // Desktop hint: Application Support/Codex or %APPDATA%/Codex presence
+      const desktopHint = id === "codex-desktop" && existing.length === 0;
+      if (id === "codex-desktop" && desktopHint) {
+        return { agentId: id, installed: false, status: "not-installed", capability: "full-replay-and-tokens", detectedPaths: [], reason: "No Codex Desktop storage detected; CLI sessions are attributed to codex-cli to avoid double-counting" };
+      }
+      if (id === "codex-desktop") {
+        // Only claim active when a desktop hint path exists; otherwise sessions belong to CLI (handled by registry dedup preferring CLI)
+        return { agentId: id, installed: false, status: "detected-no-usage", capability: "full-replay-and-tokens", detectedPaths: existing, reason: "Codex Desktop shares ~/.codex sessions with CLI; sessions attributed to codex-cli to prevent double-counting" };
+      }
+      const sessions = listCodexSessions(ctxOptsC(ctx));
+      const usage = usageFromSessions(sessions);
+      return { agentId: id, installed: existing.length > 0, status: existing.length === 0 ? "not-installed" : usage.length ? "active" : "detected-no-usage", capability: "full-replay-and-tokens", detectedPaths: existing, ...(existing.length && !usage.length ? { reason: "Installed locally; 0 sessions with provider-reported tokens found" } : {}) };
+    },
+    async discoverSources(ctx) {
+      return discoverCodexDirs(ctxOptsC(ctx)).filter((d) => isExistingDir(d) || isExistingFile(d)).map((p) => ({ path: p, canonicalPath: _ck2(p), kind: "directory" as const, origin: (ctx.env.CODEX_DATA_DIR || ctx.env.CODEX_HOME ? "env-override" : ctx.isWsl ? "wsl-windows" : "linux") as never }));
+    },
+    async scan(ctx, previousCursors) {
+      void previousCursors;
+      if (id === "codex-desktop") return { usageRecords: [], sessions: [], cursors: {}, warnings: ["codex-desktop shares ~/.codex with CLI; attributed to codex-cli"] };
+      const sessions = listCodexSessions(ctxOptsC(ctx));
+      const files = _collect2(discoverCodexDirs(ctxOptsC(ctx)), (p) => p.endsWith(".jsonl"));
+      return { usageRecords: usageFromSessions(sessions), sessions, cursors: cursorsForFiles(files), warnings: [] } satisfies AdapterScanResult;
+    },
+  };
+}
+export const codexCliAdapter = makeCodexAdapter("codex-cli");
+export const codexDesktopAdapter = makeCodexAdapter("codex-desktop");
+export const codexAdapter = codexCliAdapter;
+export function createCodexAdapter(id: "codex-cli" | "codex-desktop" = "codex-cli"): AgentAdapter { return makeCodexAdapter(id); }

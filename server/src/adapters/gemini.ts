@@ -340,7 +340,7 @@ function finishBuilder(builder: GeminiBuilder, filePath: string): AgentSession |
   const fileBase = basename(filePath).replace(/\.(json|jsonl)$/i, "");
   return {
     id: builder.id || fileBase || "gemini-session",
-    agent: "gemini",
+    agent: "gemini-cli",
     title: titleFromFirstUser(builder.messages),
     projectPath: builder.projectPath || fallbackProject,
     startedAt: builder.startTime ?? builder.messages[0]?.timestamp ?? new Date(0).toISOString(),
@@ -433,3 +433,29 @@ export function listGeminiSessions(options: GeminiListOptions = {}): AgentSessio
 }
 export const getGeminiSessions = listGeminiSessions;
 export const loadGeminiSessions = listGeminiSessions;
+
+// --- AgentAdapter conformance ---
+import type { AgentAdapter, AdapterScanResult, DiscoveryContext } from "./types.ts";
+import { usageFromSessions, cursorsForFiles, collectFiles as _collectG } from "./shared.ts";
+import { canonicalPathKey as _ckG } from "../platform/paths.ts";
+function ctxOptsG(ctx: DiscoveryContext): GeminiListOptions { return { homeDir: ctx.homedir, env: ctx.env, usersRootDir: ctx.wslUsersRoot } as GeminiListOptions; }
+export const geminiAdapter: AgentAdapter = {
+  id: "gemini-cli", name: "Gemini CLI", adapterKey: "gemini-sessions", capability: "full-replay-and-tokens",
+  async detect(ctx) {
+    const dirs = discoverGeminiDirs(ctxOptsG(ctx));
+    const existing = dirs.filter((d) => isExistingDir(d) || isExistingFile(d));
+    const sessions = existing.length ? listGeminiSessions(ctxOptsG(ctx)) : [];
+    const usage = usageFromSessions(sessions);
+    return { agentId: "gemini-cli", installed: existing.length > 0, status: existing.length === 0 ? "not-installed" : usage.length ? "active" : "detected-no-usage", capability: "full-replay-and-tokens", detectedPaths: existing, ...(existing.length && !usage.length ? { reason: "Installed locally; 0 sessions with provider-reported tokens found" } : {}) };
+  },
+  async discoverSources(ctx) {
+    return discoverGeminiDirs(ctxOptsG(ctx)).filter((d) => isExistingDir(d) || isExistingFile(d)).map((p) => ({ path: p, canonicalPath: _ckG(p), kind: "directory" as const, origin: (ctx.env.GEMINI_DATA_DIR ? "env-override" : ctx.isWsl ? "wsl-windows" : "linux") as never }));
+  },
+  async scan(ctx, previousCursors) {
+    void previousCursors;
+    const sessions = listGeminiSessions(ctxOptsG(ctx));
+    const files = _collectG(discoverGeminiDirs(ctxOptsG(ctx)), () => true);
+    return { usageRecords: usageFromSessions(sessions), sessions, cursors: cursorsForFiles(files), warnings: [] } satisfies AdapterScanResult;
+  },
+};
+export function createGeminiAdapter(): AgentAdapter { return geminiAdapter; }

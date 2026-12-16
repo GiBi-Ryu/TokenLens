@@ -194,6 +194,136 @@ export const resolveOpenCodeDbPath = findOpenCodeDbPath;
 export const getOpenCodeDbPath = findOpenCodeDbPath;
 export const findOpenCodeDatabase = findOpenCodeDbPath;
 
+// --- Expanded 9-source + multi-channel + legacy JSON discovery ---
+import { existsSync, readFileSync as _rfs, readdirSync as _rds } from "node:fs";
+import { opencodeDataDirs as _ocDirs, createDiscoveryContext, canonicalPathKey as _ckOC, platformJoin as _pj } from "../platform/paths.ts";
+import { collectFiles as _collectOC, readJsonFile as _readJson, usageFromSessions as _usageOC, cursorsForFiles as _cursorsOC, asRecord as _asRecOC, str as _strOC, num as _numOC } from "./shared.ts";
+import type { DiscoveryContext as _DCtxOC } from "../platform/paths.ts";
+
+function optsToCtx(options: OpenCodeDiscoveryOptions = {}): _DCtxOC {
+  return createDiscoveryContext({
+    ...(options.homeDir ? { homedir: options.homeDir } : {}),
+    ...(options.env ? { env: options.env as Record<string, string | undefined> } : {}),
+    ...(options.usersRootDir ? { wslUsersRoot: options.usersRootDir } : {}),
+    isWsl: isWslEnvironment(options.env ?? process.env),
+  });
+}
+
+/** All 9 OpenCode data dir candidates (dirs, not db files). */
+export function opencodeAllDataDirs(options: OpenCodeDiscoveryOptions = {}): string[] {
+  return _ocDirs(optsToCtx(options));
+}
+export const opencodeCandidateDirs = opencodeAllDataDirs;
+
+/** Discover every existing opencode.db + opencode-*.db across all data dirs. */
+export function discoverOpenCodeDbs(options: OpenCodeDiscoveryOptions = {}): string[] {
+  const out: string[] = [];
+  const env = options.env ?? process.env;
+  const envDb = env.OPENCODE_DB?.trim();
+  if (envDb && isExistingFile(envDb) && !out.includes(envDb)) out.push(envDb);
+  for (const dir of opencodeAllDataDirs(options)) {
+    // dir may itself be a db file (OPENCODE_DB / TOKENLENS_DIR file form)
+    if (isExistingFile(dir) && dir.endsWith(".db")) { if (!out.includes(dir)) out.push(dir); continue; }
+    if (!existsSync(dir)) continue;
+    // opencode.db first, then release channels deterministically
+    const primary = _pj(optsToCtx(options), dir, "opencode.db");
+    if (isExistingFile(primary) && !out.includes(primary)) out.push(primary);
+    try {
+      const entries = _rds(dir).filter((n) => /^opencode(-[A-Za-z0-9_-]+)?\.db$/i.test(n) && n !== "opencode.db").sort();
+      for (const e of entries) { const p = _pj(optsToCtx(options), dir, e); if (isExistingFile(p) && !out.includes(p)) out.push(p); }
+    } catch { /* ignore */ }
+    // nested opencode/ subdir form from env overrides
+    const nested = _pj(optsToCtx(options), dir, "opencode", "opencode.db");
+    if (isExistingFile(nested) && !out.includes(nested)) out.push(nested);
+  }
+  // legacy single-db fallback (tests with homeDir fixtures)
+  const legacy = findOpenCodeDbPath(options);
+  if (legacy && !out.includes(legacy)) out.push(legacy);
+  return out;
+}
+
+/** Parse legacy JSON storage: storage/session/<proj>/<ses>.json + message/part trees. */
+export function listLegacyOpenCodeJsonSessions(options: OpenCodeDiscoveryOptions = {}): AgentSession[] {
+  const sessions: AgentSession[] = [];
+  for (const dir of opencodeAllDataDirs(options)) {
+    const storage = _pj(optsToCtx(options), dir, "storage");
+    if (!existsSync(storage)) continue;
+    // session files anywhere under storage/session
+    const sessionFiles = _collectOC([_pj(optsToCtx(options), storage, "session")], (p) => p.endsWith(".json"));
+    const messageFiles = _collectOC([_pj(optsToCtx(options), storage, "message")], (p) => p.endsWith(".json"));
+    // group messages by sessionID field if present
+    const bySession = new Map<string, unknown[]>();
+    for (const mf of messageFiles) {
+      const rec = _asRecOC(_readJson(mf));
+      if (!rec) continue;
+      const sid = _strOC(rec.sessionID) || _strOC(rec.sessionId) || _strOC(rec.session_id);
+      if (!sid) continue;
+      const arr = bySession.get(sid) ?? []; arr.push(rec); bySession.set(sid, arr);
+    }
+    for (const sf of sessionFiles) {
+      const rec = _asRecOC(_readJson(sf));
+      if (!rec) continue;
+      const sid = _strOC(rec.id) || sf.split(/[\\/]/).pop()?.replace(/\.json$/i, "") || "";
+      if (!sid) continue;
+      const msgsRaw = Array.isArray(rec.messages) ? rec.messages : (bySession.get(sid) ?? []);
+      const messages: SessionMessage[] = [];
+      for (const raw of msgsRaw) {
+        const m = _asRecOC(raw);
+        if (!m) continue;
+        const role = _strOC(m.role) === "user" ? "user" : "assistant";
+        const tokensRec = _asRecOC(m.tokens) ?? _asRecOC(m.usage);
+        let tokens: TokenUsage | undefined;
+        if (tokensRec) {
+          const cache = _asRecOC(tokensRec.cache) ?? {};
+          const inp = _numOC(tokensRec.input ?? tokensRec.input_tokens ?? tokensRec.prompt_tokens);
+          const outp = _numOC(tokensRec.output ?? tokensRec.output_tokens ?? tokensRec.completion_tokens);
+          const reasoning = _numOC(tokensRec.reasoning ?? tokensRec.reasoning_tokens);
+          const cr = _numOC(cache.read ?? tokensRec.cacheRead ?? tokensRec.cache_read_input_tokens);
+          const cw = _numOC(cache.write ?? tokensRec.cacheWrite ?? tokensRec.cache_creation_input_tokens);
+          tokens = { input: inp, output: outp, reasoning, cacheRead: cr, cacheWrite: cw, total: inp + outp + reasoning + cr + cw };
+        }
+        const text = typeof m.content === "string" ? m.content : _strOC(m.text) || _strOC(Array.isArray(m.content) ? _asRecOC(m.content[0])?.text : undefined);
+        const msg: SessionMessage = {
+          id: _strOC(m.id) || `legacy-${messages.length}`,
+          role, timestamp: (() => { const v = m.time_created ?? m.timestamp ?? m.createdAt; return typeof v === "number" ? new Date(v).toISOString() : _strOC(v) || new Date(0).toISOString(); })(),
+          text, toolCalls: [],
+          ...(tokens && tokens.total > 0 ? { tokens } : {}),
+        };
+        if (tokens) msg.estimatedCostUsd = estimateCostUsd(_strOC(m.model) || "unknown", tokens);
+        messages.push(msg);
+      }
+      if (messages.length === 0) continue;
+      const total = messages.reduce((acc, m) => { if (m.tokens) { acc.input += m.tokens.input; acc.output += m.tokens.output; acc.reasoning += m.tokens.reasoning; acc.cacheRead += m.tokens.cacheRead; acc.cacheWrite += m.tokens.cacheWrite; acc.total += m.tokens.total; } return acc; }, { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 } as TokenUsage);
+      sessions.push({
+        id: sid, agent: "opencode",
+        title: _strOC(rec.title) || _strOC(rec.name) || "OpenCode (legacy JSON)",
+        projectPath: _strOC(rec.directory) || _strOC(rec.projectPath) || _strOC(rec.cwd) || "",
+        startedAt: messages[0]!.timestamp, updatedAt: messages[messages.length - 1]!.timestamp,
+        primaryModel: _strOC(_asRecOC(rec.model)?.id) || _strOC(rec.model) || messages.find((m) => m.tokens)?.model || "unknown",
+        totalTokens: total,
+        estimatedCostUsd: messages.reduce((s2, m) => s2 + (m.estimatedCostUsd ?? 0), 0),
+        filesTouched: [], messages,
+      });
+    }
+  }
+  return sessions;
+}
+
+/** All OpenCode sessions across every DB channel + legacy JSON, deduped by session id (more messages wins). */
+export function listAllOpenCodeSessions(options: ListOpenCodeSessionsOptions = {}): AgentSession[] {
+  const byId = new Map<string, AgentSession>();
+  const add = (s: AgentSession) => {
+    const ex = byId.get(s.id);
+    if (!ex || s.messages.length > ex.messages.length || s.totalTokens.total > ex.totalTokens.total) byId.set(s.id, s);
+  };
+  const dbs = options.dbPath ? [options.dbPath] : discoverOpenCodeDbs(options);
+  for (const db of dbs) {
+    try { for (const s of listOpenCodeSessions({ ...options, dbPath: db })) add(s); } catch { /* one bad channel must not block others */ }
+  }
+  try { for (const s of listLegacyOpenCodeJsonSessions(options)) add(s); } catch { /* ignore */ }
+  return [...byId.values()];
+}
+
 /** Open the OpenCode database strictly read-only. Throws when no DB is found. */
 export function openOpenCodeDbReadOnly(dbPath?: string): DatabaseSync {
   if (dbPath !== undefined) {
@@ -778,3 +908,33 @@ function deriveFilesTouched(messages: SessionMessage[]): AgentSession["filesTouc
   }
   return [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path));
 }
+
+// --- AgentAdapter conformance ---
+import type { AgentAdapter, AdapterScanResult, DiscoveryContext } from "./types.ts";
+export const opencodeAdapter: AgentAdapter = {
+  id: "opencode", name: "OpenCode", adapterKey: "opencode-sqlite", capability: "full-replay-and-tokens",
+  async detect(ctx) {
+    const opts: OpenCodeDiscoveryOptions = { homeDir: ctx.homedir, env: ctx.env as NodeJS.ProcessEnv, usersRootDir: ctx.wslUsersRoot };
+    const dbs = discoverOpenCodeDbs(opts);
+    const legacy = listLegacyOpenCodeJsonSessions(opts);
+    const hasAny = dbs.length > 0 || legacy.length > 0;
+    const sessions = hasAny ? listAllOpenCodeSessions(opts) : [];
+    const usage = _usageOC(sessions);
+    return { agentId: "opencode", installed: hasAny, status: !hasAny ? "not-installed" : usage.length ? "active" : "detected-no-usage", capability: "full-replay-and-tokens", detectedPaths: dbs, ...(hasAny && !usage.length ? { reason: "OpenCode storage found; 0 sessions with provider-reported tokens" } : {}) };
+  },
+  async discoverSources(ctx) {
+    const opts: OpenCodeDiscoveryOptions = { homeDir: ctx.homedir, env: ctx.env as NodeJS.ProcessEnv, usersRootDir: ctx.wslUsersRoot };
+    return discoverOpenCodeDbs(opts).map((p) => {
+      const ch = /opencode-([^/]+)\.db$/i.exec(p.replace(/\\/g, "/"))?.[1];
+      return { path: p, canonicalPath: _ckOC(p), kind: "sqlite" as const, origin: (ctx.env.OPENCODE_DB?.trim() === p || ctx.env.TOKENLENS_DIR ? "env-override" : ctx.isWsl && p.startsWith("/mnt/") ? "wsl-windows" : ctx.platform === "darwin" ? "macos" : ctx.platform === "win32" ? "windows" : "linux") as never, ...(ch ? { channel: ch } : {}) };
+    });
+  },
+  async scan(ctx, previousCursors) {
+    void previousCursors;
+    const opts: OpenCodeDiscoveryOptions = { homeDir: ctx.homedir, env: ctx.env as NodeJS.ProcessEnv, usersRootDir: ctx.wslUsersRoot };
+    const dbs = discoverOpenCodeDbs(opts);
+    const sessions = listAllOpenCodeSessions(opts);
+    return { usageRecords: _usageOC(sessions, () => dbs[0] ?? ""), sessions, cursors: _cursorsOC(dbs), warnings: [] } satisfies AdapterScanResult;
+  },
+};
+export function createOpenCodeAdapter(): AgentAdapter { return opencodeAdapter; }

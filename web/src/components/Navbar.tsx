@@ -13,6 +13,7 @@ export type AppView = "overview" | "sessions";
 const DATE_OPTIONS: Array<{ value: DateRangeFilter; label: string }> = [
   { value: "7d", label: "Last 7 Days" },
   { value: "30d", label: "Last 30 Days" },
+  { value: "90d", label: "Last 90 Days" },
   { value: "all", label: "All Time" },
 ];
 
@@ -29,6 +30,11 @@ interface NavbarProps {
   /** Rescan local logs (`POST /api/refresh`) and reload sessions in place. */
   onRefresh?: (() => void) | undefined;
   refreshing?: boolean;
+  /** Top active/detected agents to show inline (max 5 pills). */
+  topAgents?: string[] | undefined;
+  activeAgentCount?: number | undefined;
+  onOpenAgents?: (() => void) | undefined;
+  livePulse?: boolean;
 }
 
 export function Navbar({
@@ -42,6 +48,10 @@ export function Navbar({
   isDemoMode,
   onRefresh,
   refreshing = false,
+  topAgents,
+  activeAgentCount,
+  onOpenAgents,
+  livePulse = false,
 }: NavbarProps) {
   const [dateOpen, setDateOpen] = useState(false);
   const dateRef = useRef<HTMLDivElement>(null);
@@ -63,9 +73,10 @@ export function Navbar({
     };
   }, [dateOpen]);
 
+  const inlineAgents = (topAgents && topAgents.length ? topAgents : [...AGENT_ORDER]).slice(0, 5);
   const agentOptions: Array<{ value: AgentFilter; label: string }> = [
     { value: "all", label: "All" },
-    ...AGENT_ORDER.map((agent) => ({ value: agent as AgentFilter, label: AGENT_SHORT_LABELS[agent] })),
+    ...inlineAgents.map((agent) => ({ value: agent as AgentFilter, label: AGENT_SHORT_LABELS[agent] ?? agent })),
   ];
 
   return (
@@ -130,6 +141,16 @@ export function Navbar({
               </button>
             );
           })}
+          {onOpenAgents && (
+            <button
+              type="button"
+              onClick={() => onOpenAgents()}
+              className="flex items-center gap-1.5 rounded px-2.5 py-1 text-[12px] leading-4 text-secondary-text transition-colors duration-150 hover:bg-hover hover:text-primary-text"
+              aria-label="Open agents registry"
+            >
+              <span>Agents ({activeAgentCount ?? 0}/53)</span>
+            </button>
+          )}
         </div>
 
         {/* Right controls */}
@@ -198,7 +219,7 @@ export function Navbar({
           ) : (
             <>
               <span className="hidden h-8 items-center gap-1.5 rounded-lg border border-line bg-well px-2.5 text-[12px] text-secondary-text sm:inline-flex">
-                <span className="h-1.5 w-1.5 rounded-full bg-ok" aria-hidden="true" />
+                <span className={`h-1.5 w-1.5 rounded-full bg-ok ${livePulse ? "animate-pulse" : ""}`} aria-hidden="true" />
                 <span>Local · Live</span>
               </span>
               {onRefresh && (

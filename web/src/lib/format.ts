@@ -99,7 +99,7 @@ export function sessionToMarkdown(session: AgentSession): string {
   const lines: string[] = [
     `# ${session.title}`,
     "",
-    `- **Agent:** ${AGENT_LABELS[session.agent]} (${session.agent})`,
+    `- **Agent:** ${AGENT_LABELS[session.agent] ?? session.agent} (${session.agent})`,
     `- **Project:** \`${session.projectPath}\``,
     `- **Model:** \`${session.primaryModel}\``,
     `- **Started:** ${session.startedAt}`,

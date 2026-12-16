@@ -8,6 +8,10 @@
       "types": "./types.ts",
       "default": "./types.ts"
     },
+    "./agents": {
+      "types": "./agents.ts",
+      "default": "./agents.ts"
+    },
     "./types": {
       "types": "./types.ts",
       "default": "./types.ts"

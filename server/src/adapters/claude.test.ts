@@ -18,7 +18,7 @@ describe("Claude Code adapter", () => {
     const session = sessions[0]!;
 
     expect(session.id).toBe("claude-fixture-1");
-    expect(session.agent).toBe("claude");
+    expect(session.agent).toBe("claude-code");
     expect(session.title).toBe("Demo login fix");
     expect(session.projectPath).toBe("C:/demo/project");
     expect(session.primaryModel).toBe("claude-sonnet-4-5");
@@ -110,5 +110,22 @@ describe("Claude Code adapter", () => {
     it("survives empty and fully-corrupt files", () => {
       expect(listClaudeSessions({ roots: [dir] })).toEqual([]);
     });
+  });
+});
+
+describe("claude adapter conformance (expanded)", () => {
+  it("adapter scan emits NormalizedUsage with disjoint anthropic buckets", async () => {
+    const { claudeAdapter } = await import("./claude.ts");
+    const { createDiscoveryContext } = await import("../platform/paths.ts");
+    const ctx = createDiscoveryContext({ platform: "linux", homedir: "/nope-claude-conf", env: { CLAUDE_DATA_DIR: join(process.cwd(), "src/__fixtures__/claude/projects") } });
+    const det = await claudeAdapter.detect(ctx);
+    expect(det.agentId).toBe("claude-code");
+    const scan = await claudeAdapter.scan(ctx);
+    expect(scan.sessions[0]?.agent).toBe("claude-code");
+    for (const u of scan.usageRecords) {
+      expect(u.totalTokens).toBe(u.inputTokens + u.outputTokens + u.cacheReadTokens + u.cacheWriteTokens + u.reasoningTokens);
+      expect(u.accounting).toBe("provider-reported");
+      expect(u.id).toHaveLength(64);
+    }
   });
 });

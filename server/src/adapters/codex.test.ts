@@ -110,3 +110,36 @@ describe("Codex CLI adapter", () => {
     }
   });
 });
+
+describe("codex adapter conformance + total_token_usage diff fallback (expanded)", () => {
+  it("cli adapter active; desktop adapter does not double-count shared sessions", async () => {
+    const { codexCliAdapter, codexDesktopAdapter } = await import("./codex.ts");
+    const { createDiscoveryContext } = await import("../platform/paths.ts");
+    const ctx = createDiscoveryContext({ platform: "linux", homedir: "/nope-codex-conf", env: { CODEX_DATA_DIR: join(process.cwd(), "src/__fixtures__/codex/sessions") } });
+    const cliScan = await codexCliAdapter.scan(ctx);
+    const deskScan = await codexDesktopAdapter.scan(ctx);
+    expect(cliScan.sessions.length).toBeGreaterThan(0);
+    expect(cliScan.sessions.every((s) => s.agent === "codex-cli")).toBe(true);
+    expect(deskScan.usageRecords).toEqual([]);
+    expect(deskScan.sessions).toEqual([]);
+  });
+  it("total_token_usage positive diffs used only when last_token_usage absent", async () => {
+    const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const dir = mkdtempSync(join(tmpdir(), "tokenlens-codex-total-"));
+    try {
+      const lines = [
+        { type: "session_meta", timestamp: "2026-01-01T10:00:00.000Z", payload: { session_id: "codex-total-1", cwd: "/demo" } },
+        { type: "event_msg", timestamp: "2026-01-01T10:01:00.000Z", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 1000, cached_input_tokens: 200, output_tokens: 110, reasoning_output_tokens: 10 } } } },
+        { type: "event_msg", timestamp: "2026-01-01T10:02:00.000Z", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 1000, cached_input_tokens: 200, output_tokens: 110, reasoning_output_tokens: 10 } } } },
+        { type: "event_msg", timestamp: "2026-01-01T10:03:00.000Z", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 1500, cached_input_tokens: 300, output_tokens: 210, reasoning_output_tokens: 30 } } } },
+      ];
+      writeFileSync(join(dir, "rollout-total.jsonl"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+      const { listCodexSessions } = await import("./codex.ts");
+      const sessions = listCodexSessions({ roots: [dir] });
+      const total = sessions.reduce((s, x) => s + x.totalTokens.total, 0);
+      // first snapshot seeds baseline (no count), repeated snapshot adds 0, third adds diff: input500? fresh: (1500-300)-(1000-200)=400, cached100, output visible (210-30)-(110-10)=80, reasoning20 => 600
+      expect(total).toBe(600);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});

@@ -1,0 +1,1 @@
+[{"id":"ui-1","type":"user_feedback","timestamp":1767225600000,"text":"please fix bug"},{"id":"ui-2","type":"api_req_started","timestamp":1767225660000,"payload":{"tokensIn":1000,"tokensOut":200,"cacheReads":300,"cacheWrites":50,"cost":0.01,"model":"claude-sonnet-4","modelProvider":"anthropic"}}]

@@ -329,6 +329,10 @@ export function SessionsView({
     () => getSessions({ agent: agentFilter }, sessions),
     [agentFilter, sessions],
   );
+  const presentAgents = useMemo(() => {
+    const present = [...new Set(sessions.map((s) => s.agent))];
+    return [...AGENT_ORDER.filter((a) => present.includes(a)), ...present.filter((a) => !AGENT_ORDER.includes(a))];
+  }, [sessions]);
   const sidebarSessions = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return agentSessions;
@@ -443,7 +447,7 @@ export function SessionsView({
               >
                 All
               </button>
-              {AGENT_ORDER.map((agent) => {
+              {presentAgents.map((agent) => {
                 const active = agentFilter === agent;
                 return (
                   <button
@@ -530,6 +534,14 @@ export function SessionsView({
                 <span className="rounded border border-line bg-card px-1.5 py-0.5 text-secondary-text">
                   {session.primaryModel}
                 </span>
+                {(session.accounting ?? session.messages.find((m) => m.accounting)?.accounting) && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="rounded border border-line bg-card px-1.5 py-0.5 text-secondary-text">
+                      {(session.accounting ?? session.messages.find((m) => m.accounting)?.accounting) === "locally-estimated" ? "Estimated" : "Provider-reported"}
+                    </span>
+                  </>
+                )}
                 <span aria-hidden="true">·</span>
                 <span>
                   {turns} turns · {formatNumber(session.totalTokens.total)} tokens · {formatUsd(session.estimatedCostUsd)}

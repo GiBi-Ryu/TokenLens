@@ -269,7 +269,7 @@ function parseClaudeFile(filePath: string): AgentSession | null {
 
   return {
     id: sessionId,
-    agent: "claude",
+    agent: "claude-code",
     title: builder.customTitle || titleFromFirstUser(builder.messages),
     projectPath: toForwardSlashes(projectPath),
     startedAt: builder.firstTimestamp ?? builder.messages[0]?.timestamp ?? new Date(0).toISOString(),
@@ -303,3 +303,29 @@ export function listClaudeSessions(options: ClaudeListOptions = {}): AgentSessio
 }
 export const getClaudeSessions = listClaudeSessions;
 export const loadClaudeSessions = listClaudeSessions;
+
+// --- AgentAdapter conformance ---
+import type { AgentAdapter, AdapterScanResult, DiscoveryContext } from "./types.ts";
+import { usageFromSessions, cursorsForFiles, collectFiles as _collect } from "./shared.ts";
+import { canonicalPathKey } from "../platform/paths.ts";
+function ctxOpts(ctx: DiscoveryContext): ClaudeListOptions { return { homeDir: ctx.homedir, env: ctx.env } as ClaudeListOptions; }
+export const claudeAdapter: AgentAdapter = {
+  id: "claude-code", name: "Claude Code", adapterKey: "claude-jsonl", capability: "full-replay-and-tokens",
+  async detect(ctx) {
+    const dirs = discoverClaudeDirs(ctxOpts(ctx));
+    const existing = dirs.filter((d) => isExistingDir(d) || isExistingFile(d));
+    const sessions = existing.length ? listClaudeSessions(ctxOpts(ctx)) : [];
+    const usage = usageFromSessions(sessions);
+    return { agentId: "claude-code", installed: existing.length > 0, status: existing.length === 0 ? "not-installed" : usage.length ? "active" : "detected-no-usage", capability: "full-replay-and-tokens", detectedPaths: existing, ...(existing.length && !usage.length ? { reason: "Installed locally; 0 sessions with provider-reported tokens found" } : {}) };
+  },
+  async discoverSources(ctx) {
+    return discoverClaudeDirs(ctxOpts(ctx)).filter((d) => isExistingDir(d) || isExistingFile(d)).map((p) => ({ path: p, canonicalPath: canonicalPathKey(p), kind: "directory" as const, origin: (ctx.env.CLAUDE_DATA_DIR ? "env-override" : ctx.isWsl ? "wsl-windows" : "linux") as never }));
+  },
+  async scan(ctx, previousCursors) {
+    void previousCursors;
+    const sessions = listClaudeSessions(ctxOpts(ctx));
+    const files = _collect(discoverClaudeDirs(ctxOpts(ctx)), (p) => p.endsWith(".jsonl"));
+    return { usageRecords: usageFromSessions(sessions, (s) => files.find((f) => f.includes(s.id)) ?? ""), sessions, cursors: cursorsForFiles(files), warnings: [] } satisfies AdapterScanResult;
+  },
+};
+export function createClaudeAdapter(): AgentAdapter { return claudeAdapter; }

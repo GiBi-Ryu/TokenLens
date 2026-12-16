@@ -1,0 +1,1 @@
+{"session_id":"openhands-fixture-1","cwd":"/demo/oh","timestamp":"2026-01-01T10:00:00.000Z","model":"gpt-5","metrics":{"accumulated_token_usage":{"input_tokens":1000,"output_tokens":500,"cache_read_tokens":100}}}

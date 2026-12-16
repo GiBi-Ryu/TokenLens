@@ -1,7 +1,12 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, openSync, readSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { createHash } from "node:crypto";
 import type { SessionMessage, TokenUsage, ToolCall } from "@tokenlens/shared";
+import { canonicalPathKey } from "../platform/paths.ts";
+import { readIncrementalLines, cursorForFile } from "../scanner/watcher.ts";
+import type { ScanCursor } from "./types.ts";
 
 /**
  * Shared helpers for the file-based adapters (Claude Code, Codex CLI,
@@ -50,8 +55,58 @@ export function str(value: unknown, fallback = ""): string {
 }
 
 export function num(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
 }
+
+/** Safe non-negative integer token count (NaN/negative -> 0). */
+export function safeTokenCount(value: unknown): number { return num(value); }
+
+export function sha256Id(input: string): string {
+  return createHash("sha256").update(input, "utf8").digest("hex");
+}
+
+export function openReadOnlySqlite(dbPath: string): DatabaseSync {
+  return new DatabaseSync(dbPath, { readOnly: true, timeout: 3000 });
+}
+
+export function sqliteTables(db: DatabaseSync): string[] {
+  try {
+    const rows = db.prepare("SELECT name FROM sqlite_master WHERE type IN ('table','view')").all() as unknown as Row[];
+    return rows.map((r) => str(r.name)).filter(Boolean);
+  } catch { return []; }
+}
+
+export function sqliteColumns(db: DatabaseSync, table: string): string[] {
+  try {
+    const safe = table.replace(/[^A-Za-z0-9_]/g, "");
+    const rows = db.prepare(`PRAGMA table_info(${safe})`).all() as unknown as Row[];
+    return rows.map((r) => str(r.name)).filter(Boolean);
+  } catch { return []; }
+}
+
+/**
+ * Incremental JSONL reader honoring ScanCursor byteOffset+remainder.
+ * Returns parsed rows; incomplete trailing line is held in cursor.remainder.
+ */
+export function readJsonLinesIncremental(
+  filePath: string,
+  previous?: ScanCursor | null,
+): { rows: unknown[]; cursor: ScanCursor } {
+  const { lines, cursor } = readIncrementalLines(filePath, previous ?? undefined);
+  const rows: unknown[] = [];
+  for (const line of lines) {
+    try { rows.push(JSON.parse(line) as unknown); } catch { /* skip malformed */ }
+  }
+  return { rows, cursor };
+}
+
+export function cursorForJsonl(filePath: string, previous?: ScanCursor | null): ScanCursor {
+  const { cursor } = readIncrementalLines(filePath, previous ?? undefined);
+  return cursor;
+}
+
+export function fileCursor(filePath: string): ScanCursor { return cursorForFile(filePath); }
+export { canonicalPathKey };
 
 /** First finite numeric value among the given unknown fields. */
 export function firstNum(record: Row, keys: string[]): number {
@@ -169,8 +224,13 @@ export function collectFiles(
   predicate: (path: string) => boolean,
 ): string[] {
   const found = new Set<string>();
+  const visited = new Set<string>();
   const walk = (dir: string, depth: number): void => {
     if (depth > MAX_WALK_DEPTH) return;
+    let real = dir;
+    try { real = realpathSync(dir); } catch { /* ignore */ }
+    if (visited.has(real)) return;
+    visited.add(real);
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
@@ -357,4 +417,63 @@ export function titleFromFirstUser(messages: SessionMessage[], fallback = "Untit
 
 export function baseName(path: string): string {
   return basename(path.replace(/\\/g, "/"));
+}
+
+import type { AgentSession, NormalizedUsage } from "@tokenlens/shared";
+import { estimateCostUsd, inferProvider } from "../pricing.ts";
+import { stableRecordId } from "../scanner/dedup.ts";
+import { getAgentName, normalizeLegacyAgentId } from "@tokenlens/shared";
+
+/** Derive NormalizedUsage[] from parsed sessions (per assistant message with tokens). */
+export function usageFromSessions(sessions: AgentSession[], sourcePathFor?: (s: AgentSession) => string): NormalizedUsage[] {
+  const out: NormalizedUsage[] = [];
+  for (const s of sessions) {
+    const agentId = normalizeLegacyAgentId(s.agent) ?? s.agent;
+    let emitted = false;
+    s.messages.forEach((m, idx) => {
+      if (!m.tokens || m.tokens.total <= 0) return;
+      emitted = true;
+      const model = m.model ?? s.primaryModel;
+      const provider = m.provider ?? s.provider ?? inferProvider(model);
+      const cost = m.estimatedCostUsd ?? estimateCostUsd(model, m.tokens);
+      out.push({
+        id: stableRecordId({ agentId, sessionId: s.id, messageId: m.id, sequenceKey: `${idx}:${m.id}` }),
+        agentId: agentId as never, agentName: getAgentName(agentId), sessionId: s.id,
+        messageId: m.id, ...(model ? { model } : {}), ...(provider ? { provider } : {}),
+        timestamp: m.timestamp,
+        inputTokens: m.tokens.input, outputTokens: m.tokens.output,
+        cacheReadTokens: m.tokens.cacheRead, cacheWriteTokens: m.tokens.cacheWrite,
+        reasoningTokens: m.tokens.reasoning, totalTokens: m.tokens.total,
+        cost, costAccounting: "locally-estimated" as const,
+        accounting: m.accounting ?? s.accounting ?? "provider-reported",
+        granularity: "message", sourcePath: sourcePathFor?.(s) ?? "",
+      });
+    });
+    if (!emitted && s.totalTokens.total > 0) {
+      const model = s.primaryModel && s.primaryModel !== "unknown" ? s.primaryModel : undefined;
+      out.push({
+        id: stableRecordId({ agentId, sessionId: s.id, sequenceKey: "session-total" }),
+        agentId: agentId as never, agentName: getAgentName(agentId), sessionId: s.id,
+        ...(model ? { model } : {}), ...(s.provider ? { provider: s.provider } : (model && inferProvider(model) ? { provider: inferProvider(model) } : {})),
+        timestamp: s.updatedAt || s.startedAt,
+        inputTokens: s.totalTokens.input, outputTokens: s.totalTokens.output,
+        cacheReadTokens: s.totalTokens.cacheRead, cacheWriteTokens: s.totalTokens.cacheWrite,
+        reasoningTokens: s.totalTokens.reasoning, totalTokens: s.totalTokens.total,
+        cost: s.estimatedCostUsd, costAccounting: "locally-estimated" as const,
+        accounting: s.accounting ?? "provider-reported", granularity: "session",
+        sourcePath: sourcePathFor?.(s) ?? "",
+      });
+    }
+  }
+  return out;
+}
+
+export function cursorsForFiles(files: string[], previous?: Record<string, ScanCursor>): Record<string, ScanCursor> {
+  const out: Record<string, ScanCursor> = {};
+  void previous;
+  for (const f of files) {
+    const c = cursorForFile(f);
+    out[c.canonicalPath] = c;
+  }
+  return out;
 }

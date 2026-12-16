@@ -4,6 +4,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { Navbar, type AppView } from "./components/Navbar";
 import { Overview } from "./components/Overview";
 import { SessionsView } from "./components/SessionsView";
+import { AgentsStatusModal } from "./components/AgentsStatusModal";
 import {
   getAllSessions,
   getAnchorIso,
@@ -11,10 +12,15 @@ import {
   getSessionById,
   getSessions,
   isDemoEnv,
+  loadAgents,
   loadSessions,
   pickInitialSessionId,
   refreshSessions,
+  subscribeLiveUpdates,
+  deriveAgentsFromSessions,
+  type AccountingFilter,
   type AgentFilter,
+  type AgentRegistryEntry,
   type DateRangeFilter,
 } from "./lib/data";
 
@@ -43,6 +49,12 @@ export default function App() {
   const [highlightToolId, setHighlightToolId] = useState<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(() => initialParams.get("palette") === "1");
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [agents, setAgents] = useState<AgentRegistryEntry[]>(() => deriveAgentsFromSessions(isDemoEnv ? getAllSessions() : []));
+  const [agentsOpen, setAgentsOpen] = useState(false);
+  const [modelFilter, setModelFilter] = useState("all");
+  const [providerFilter, setProviderFilter] = useState("all");
+  const [accountingFilter, setAccountingFilter] = useState<AccountingFilter>("all");
+  const [livePulse, setLivePulse] = useState(false);
 
   // Load live sessions on startup (skipped in demo env; loadSessions itself
   // falls back to mock data when the API is unreachable).
@@ -54,6 +66,7 @@ export default function App() {
         if (cancelled) return;
         setSessions(result.sessions);
         setDemoMode(result.isDemoMode);
+        void loadAgents(result.sessions).then((a) => { if (!cancelled) setAgents(a); });
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -62,6 +75,18 @@ export default function App() {
       cancelled = true;
     };
   }, []);
+
+  // Live SSE updates: reload sessions+agents when background scan completes.
+  useEffect(() => {
+    if (isDemoEnv || demoMode) return;
+    const unsub = subscribeLiveUpdates(() => {
+      setLivePulse(true);
+      window.setTimeout(() => setLivePulse(false), 2500);
+      void loadSessions().then((r) => { setSessions(r.sessions); setDemoMode(r.isDemoMode); }).catch(() => undefined);
+      void loadAgents().then(setAgents).catch(() => undefined);
+    });
+    return unsub;
+  }, [demoMode]);
 
   // Keep the selection valid once (live) sessions arrive or are refreshed.
   useEffect(() => {
@@ -72,14 +97,16 @@ export default function App() {
   }, [sessions, selectedSessionId]);
 
   const filteredSessions = useMemo(
-    () => getSessions({ agent: agentFilter, dateRange }, sessions),
-    [agentFilter, dateRange, sessions],
+    () => getSessions({ agent: agentFilter, dateRange, model: modelFilter, provider: providerFilter, accounting: accountingFilter }, sessions),
+    [agentFilter, dateRange, sessions, modelFilter, providerFilter, accountingFilter],
   );
   const stats = useMemo(
-    () => getOverviewStats({ agent: agentFilter, dateRange }, sessions),
-    [agentFilter, dateRange, sessions],
+    () => getOverviewStats({ agent: agentFilter, dateRange, model: modelFilter, provider: providerFilter, accounting: accountingFilter }, sessions),
+    [agentFilter, dateRange, sessions, modelFilter, providerFilter, accountingFilter],
   );
   const anchorIso = useMemo(() => getAnchorIso(sessions), [sessions]);
+  const topAgents = useMemo(() => agents.filter((a) => a.status === "active").map((a) => a.id), [agents]);
+  const activeAgentCount = useMemo(() => agents.filter((a) => a.status === "active").length, [agents]);
 
   const openSession = useCallback(
     (sessionId: string, messageId?: string, toolCallId?: string) => {
@@ -108,6 +135,7 @@ export default function App() {
       const result = await refreshSessions();
       setSessions(result.sessions);
       setDemoMode(result.isDemoMode);
+      void loadAgents(result.sessions).then(setAgents).catch(() => undefined);
     } catch {
       // Keep the previous sessions on screen when a rescan fails.
     } finally {
@@ -139,6 +167,10 @@ export default function App() {
         isDemoMode={demoMode}
         onRefresh={demoMode ? undefined : handleRefresh}
         refreshing={refreshing || loading}
+        topAgents={topAgents.length ? topAgents : undefined}
+        activeAgentCount={activeAgentCount}
+        onOpenAgents={() => setAgentsOpen(true)}
+        livePulse={livePulse}
       />
       {loading ? (
         <main className="mx-auto flex w-full max-w-[1440px] px-4 py-6 sm:px-6">
@@ -152,8 +184,8 @@ export default function App() {
           <div className="flex w-full flex-col items-center justify-center gap-2 rounded-lg border border-line bg-card px-6 py-16 text-center">
             <p className="text-[15px] font-medium text-primary-text">No local sessions found</p>
             <p className="max-w-md text-[13px] leading-5 text-muted-text">
-              TokenLens found no OpenCode sessions on this machine yet. Run OpenCode locally, then
-              press Refresh to rescan.
+              TokenLens found no local agent sessions on this machine yet. Run a coding agent locally, then
+              press Refresh to rescan. See the Agents registry for detection status.
             </p>
           </div>
         </main>
@@ -163,6 +195,14 @@ export default function App() {
           sessions={filteredSessions}
           anchorIso={anchorIso}
           onOpenSession={openSession}
+          agents={agents}
+          onOpenAgents={() => setAgentsOpen(true)}
+          modelFilter={modelFilter}
+          onModelFilterChange={setModelFilter}
+          providerFilter={providerFilter}
+          onProviderFilterChange={setProviderFilter}
+          accountingFilter={accountingFilter}
+          onAccountingFilterChange={setAccountingFilter}
         />
       ) : (
         <SessionsView
@@ -182,6 +222,13 @@ export default function App() {
           sessions={sessions}
           onClose={() => setPaletteOpen(false)}
           onOpenSession={openSession}
+        />
+      )}
+      {agentsOpen && (
+        <AgentsStatusModal
+          agents={agents}
+          onClose={() => setAgentsOpen(false)}
+          onSelectAgent={(id) => setAgentFilter(id)}
         />
       )}
     </div>

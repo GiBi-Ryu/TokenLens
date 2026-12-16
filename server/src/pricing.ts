@@ -66,6 +66,31 @@ export const MODEL_PRICING: PricingRule[] = [
   // Gemini
   { model: "gemini-2.5-pro", input: 1.25, output: 10.0, cacheRead: 0.125, cacheWrite: 1.25 },
   { model: "gemini-2.5-flash", input: 0.3, output: 2.5, cacheRead: 0.03, cacheWrite: 0.3 },
+  // Qwen / Alibaba
+  { model: "qwen3-max", input: 1.2, output: 6.0, cacheRead: 0.12, cacheWrite: 1.2 },
+  { model: "qwen3", input: 0.3, output: 1.2, cacheRead: 0.03, cacheWrite: 0.3 },
+  { model: "qwen2.5-coder", input: 0.28, output: 1.4, cacheRead: 0.03, cacheWrite: 0.28 },
+  // Moonshot / Kimi
+  { model: "kimi-k2", input: 0.6, output: 2.5, cacheRead: 0.15, cacheWrite: 0.6 },
+  { model: "moonshot", input: 0.6, output: 2.5, cacheRead: 0.15, cacheWrite: 0.6 },
+  // Meta / Muse Spark family (generic paid row; free variants -> $0 above)
+  { model: "muse-spark", input: 0.5, output: 2.0, cacheRead: 0.05, cacheWrite: 0.5 },
+  { model: "llama", input: 0.2, output: 0.2, cacheRead: 0.02, cacheWrite: 0.2 },
+  // Mistral
+  { model: "mistral-large", input: 2.0, output: 6.0, cacheRead: 0.2, cacheWrite: 2.0 },
+  { model: "codestral", input: 0.3, output: 0.9, cacheRead: 0.03, cacheWrite: 0.3 },
+  { model: "mistral", input: 0.2, output: 0.6, cacheRead: 0.02, cacheWrite: 0.2 },
+  // xAI Grok
+  { model: "grok", input: 2.0, output: 10.0, cacheRead: 0.2, cacheWrite: 2.0 },
+  // Amazon Bedrock / Nova
+  { model: "nova-pro", input: 0.8, output: 3.2, cacheRead: 0.08, cacheWrite: 0.8 },
+  { model: "nova-lite", input: 0.06, output: 0.24, cacheRead: 0.015, cacheWrite: 0.06 },
+  { model: "nova-micro", input: 0.035, output: 0.14, cacheRead: 0.009, cacheWrite: 0.035 },
+  { model: "amazon-nova", input: 0.8, output: 3.2, cacheRead: 0.08, cacheWrite: 0.8 },
+  // OpenAI generic
+  { model: "gpt-4o", input: 2.5, output: 10.0, cacheRead: 1.25, cacheWrite: 2.5 },
+  { model: "gpt-4o-mini", input: 0.15, output: 0.6, cacheRead: 0.075, cacheWrite: 0.15 },
+  { model: "o4-mini", input: 1.1, output: 4.4, cacheRead: 0.275, cacheWrite: 1.1 },
 ];
 export const MODEL_PRICING_TABLE = MODEL_PRICING;
 
@@ -132,7 +157,78 @@ const MATCHERS: Array<{ rule: PricingRule; test: (n: string) => boolean }> = [
   { rule: pricingRule("gemini-2.5-pro"), test: (n) => n.includes("gemini") && n.includes("2.5") && n.includes("pro") },
   { rule: pricingRule("gemini-2.5-flash"), test: (n) => n.includes("gemini") && n.includes("flash") },
   { rule: pricingRule("gemini-2.5-pro"), test: (n) => n.includes("gemini") && n.includes("pro") },
+  { rule: pricingRule("qwen3-max"), test: (n) => n.includes("qwen") && n.includes("max") },
+  { rule: pricingRule("qwen2.5-coder"), test: (n) => n.includes("qwen") && n.includes("coder") },
+  { rule: pricingRule("qwen3"), test: (n) => n.includes("qwen") },
+  { rule: pricingRule("kimi-k2"), test: (n) => n.includes("kimi") },
+  { rule: pricingRule("moonshot"), test: (n) => n.includes("moonshot") },
+  { rule: pricingRule("muse-spark"), test: (n) => n.includes("muse") && n.includes("spark") },
+  { rule: pricingRule("llama"), test: (n) => n.includes("llama") },
+  { rule: pricingRule("mistral-large"), test: (n) => n.includes("mistral") && n.includes("large") },
+  { rule: pricingRule("codestral"), test: (n) => n.includes("codestral") },
+  { rule: pricingRule("mistral"), test: (n) => n.includes("mistral") || n.includes("devstral") || n.includes("magistral") },
+  { rule: pricingRule("grok"), test: (n) => n.includes("grok") },
+  { rule: pricingRule("nova-pro"), test: (n) => n.includes("nova") && n.includes("pro") },
+  { rule: pricingRule("nova-lite"), test: (n) => n.includes("nova") && n.includes("lite") },
+  { rule: pricingRule("nova-micro"), test: (n) => n.includes("nova") && n.includes("micro") },
+  { rule: pricingRule("amazon-nova"), test: (n) => n.includes("nova") },
+  { rule: pricingRule("gpt-4o-mini"), test: (n) => n.includes("gpt-4o") && n.includes("mini") },
+  { rule: pricingRule("gpt-4o"), test: (n) => n.includes("gpt-4o") },
+  { rule: pricingRule("o4-mini"), test: (n) => hasToken(n, "o4") || n.includes("o4-mini") },
+  { rule: pricingRule("gpt-5"), test: (n) => n.includes("gpt-5") },
 ];
+
+const PROVIDER_PATTERNS: Array<{ provider: string; test: (n: string, raw: string) => boolean }> = [
+  { provider: "anthropic", test: (n) => n.includes("claude") },
+  { provider: "openai", test: (n) => n.includes("gpt") || n.startsWith("o3") || n.startsWith("o4") || n.includes("codex") },
+  { provider: "google", test: (n) => n.includes("gemini") },
+  { provider: "deepseek", test: (n) => n.includes("deepseek") },
+  { provider: "alibaba", test: (n) => n.includes("qwen") },
+  { provider: "moonshot", test: (n) => n.includes("kimi") || n.includes("moonshot") },
+  { provider: "meta", test: (n) => n.includes("llama") || (n.includes("muse") && !n.includes("claude")) },
+  { provider: "mistral", test: (n) => n.includes("mistral") || n.includes("codestral") || n.includes("devstral") },
+  { provider: "xai", test: (n) => n.includes("grok") },
+  { provider: "amazon", test: (n) => n.includes("nova") || n.includes("titan") || n.includes("amazon") },
+];
+
+/** Infer canonical provider id from model id, honoring an explicit provider. */
+export function inferProvider(
+  model: string | null | undefined,
+  explicitProvider?: string | null,
+): string | undefined {
+  const explicit = (explicitProvider ?? "").trim().toLowerCase();
+  if (explicit) {
+    if (explicit.includes("anthropic") || explicit === "claude") return "anthropic";
+    if (explicit.includes("openai")) return "openai";
+    if (explicit.includes("google") || explicit === "gemini") return "google";
+    if (explicit.includes("deepseek")) return "deepseek";
+    if (explicit.includes("qwen") || explicit.includes("alibaba")) return "alibaba";
+    if (explicit.includes("kimi") || explicit.includes("moonshot")) return "moonshot";
+    if (explicit.includes("meta") || explicit.includes("muse")) return "meta";
+    if (explicit.includes("mistral")) return "mistral";
+    if (explicit.includes("xai") || explicit.includes("grok")) return "xai";
+    if (explicit.includes("amazon") || explicit.includes("bedrock") || explicit.includes("nova")) return "amazon";
+    return explicit;
+  }
+  const raw = (model ?? "").trim();
+  if (!raw) return undefined;
+  const prefix = raw.split("/")[0]?.toLowerCase() ?? "";
+  const byPrefix =
+    prefix === "anthropic" ? "anthropic"
+    : prefix === "openai" ? "openai"
+    : prefix === "google" ? "google"
+    : prefix === "deepseek" ? "deepseek"
+    : prefix === "moonshot" ? "moonshot"
+    : prefix === "meta" ? "meta"
+    : prefix === "mistral" ? "mistral"
+    : prefix === "xai" ? "xai"
+    : prefix === "amazon" ? "amazon"
+    : undefined;
+  if (byPrefix) return byPrefix;
+  const normalized = normalizeModelId(raw);
+  for (const p of PROVIDER_PATTERNS) if (p.test(normalized, raw)) return p.provider;
+  return undefined;
+}
 
 export interface ResolvedPricing extends ModelPricing {
   model: string;

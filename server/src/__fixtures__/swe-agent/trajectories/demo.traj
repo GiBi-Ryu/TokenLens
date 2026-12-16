@@ -1,0 +1,1 @@
+{"instance_id":"swe-fixture-1","info":{"model":"gpt-5","model_stats":{"input_tokens":800,"output_tokens":200}},"history":[{"action":"echo hi","observation":"hi"}]}

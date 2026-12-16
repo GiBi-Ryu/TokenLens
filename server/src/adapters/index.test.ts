@@ -64,19 +64,19 @@ describe("loadAllSessions registry", () => {
       env: {},
     });
 
-    expect(sources.map((s) => s.agent)).toEqual(["opencode", "claude", "codex", "gemini"]);
+    expect(sources.map((s) => s.agent)).toEqual(["opencode", "claude-code", "codex-cli", "gemini-cli"]);
     expect(sources.every((s) => s.found)).toBe(true);
     const countFor = (agent: string): number =>
       sources.find((s) => s.agent === agent)?.sessionCount ?? -1;
     expect(countFor("opencode")).toBe(1);
-    expect(countFor("claude")).toBe(1);
-    expect(countFor("codex")).toBe(2);
-    expect(countFor("gemini")).toBe(2);
+    expect(countFor("claude-code")).toBe(1);
+    expect(countFor("codex-cli")).toBe(2);
+    expect(countFor("gemini-cli")).toBe(2);
 
     expect(sessions).toHaveLength(6);
     expect(new Set(sessions.map((s) => `${s.agent}:${s.id}`)).size).toBe(6);
     expect(new Set(sessions.map((s) => s.agent))).toEqual(
-      new Set(["opencode", "claude", "codex", "gemini"]),
+      new Set(["opencode", "claude-code", "codex-cli", "gemini-cli"]),
     );
     // Newest first by updatedAt (gemini-fixture-2 is the newest fixture).
     expect(sessions[0]?.id).toBe("gemini-fixture-2");
@@ -116,8 +116,8 @@ describe("loadAllSessions registry", () => {
     });
     expect(sources.find((s) => s.agent === "opencode")?.sessionCount).toBe(0);
     expect(sessions.length).toBeGreaterThan(0);
-    expect(sessions.some((s) => s.agent === "claude")).toBe(true);
-    expect(sessions.some((s) => s.agent === "codex")).toBe(true);
-    expect(sessions.some((s) => s.agent === "gemini")).toBe(true);
+    expect(sessions.some((s) => s.agent === "claude-code")).toBe(true);
+    expect(sessions.some((s) => s.agent === "codex-cli")).toBe(true);
+    expect(sessions.some((s) => s.agent === "gemini-cli")).toBe(true);
   });
 });

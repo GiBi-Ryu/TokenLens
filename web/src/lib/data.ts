@@ -1,4 +1,5 @@
-import type { AgentName, AgentSession, OverviewStats, SessionMessage } from "@tokenlens/shared";
+import type { AgentId, AgentName, AgentSession, DetectionResult, OverviewStats, SessionMessage } from "@tokenlens/shared";
+import { SUPPORTED_AGENTS, getAgentName, normalizeLegacyAgentId } from "@tokenlens/shared";
 import mockData from "../../../shared/mock-data.json";
 
 /**
@@ -25,37 +26,69 @@ export const isDemoEnv = import.meta.env.VITE_DEMO_MODE === "true";
  */
 export let isDemoMode = true;
 
-export type AgentFilter = AgentName | "all";
-export type DateRangeFilter = "7d" | "30d" | "all";
+export type AgentFilter = AgentId | "all" | string;
+export type DateRangeFilter = "7d" | "30d" | "90d" | "all";
+export type AccountingFilter = "all" | "provider-reported" | "locally-estimated";
+export type GranularityFilter = "day" | "week" | "month";
 
 export interface SessionFilters {
-  agent?: AgentFilter;
-  dateRange?: DateRangeFilter;
-  query?: string;
+  agent?: AgentFilter | undefined;
+  dateRange?: DateRangeFilter | undefined;
+  query?: string | undefined;
+  model?: string | undefined;
+  provider?: string | undefined;
+  accounting?: AccountingFilter | string | undefined;
+  granularity?: GranularityFilter | undefined;
 }
 
-export const AGENT_LABELS: Record<AgentName, string> = {
+/** Normalize any session (live or mock) to canonical agent ids. */
+export function normalizeSessions(sessions: AgentSession[]): AgentSession[] {
+  return sessions.map((s) => {
+    const agent = normalizeLegacyAgentId(s.agent) ?? (s.agent as unknown as AgentId);
+    return agent === s.agent ? s : { ...s, agent };
+  });
+}
+
+export const AGENT_LABELS: Record<string, string> = Object.fromEntries(
+  SUPPORTED_AGENTS.map((a) => [a.id, a.name]),
+);
+
+export const AGENT_SHORT_LABELS: Record<string, string> = {
+  ...Object.fromEntries(SUPPORTED_AGENTS.map((a) => [a.id, a.name])),
   opencode: "OpenCode",
-  claude: "Claude Code",
-  codex: "Codex",
-  gemini: "Gemini",
+  "claude-code": "Claude",
+  "codex-cli": "Codex",
+  "gemini-cli": "Gemini",
 };
 
-export const AGENT_SHORT_LABELS: Record<AgentName, string> = {
-  opencode: "OpenCode",
-  claude: "Claude",
-  codex: "Codex",
-  gemini: "Gemini",
+/** Category palette documented in DESIGN.md; the four original agents keep exact DESIGN.md colors. */
+export const AGENT_CATEGORY_COLORS: Record<string, string> = {
+  terminal: "#38BDF8",
+  ide: "#A78BFA",
+  desktop: "#34D399",
+  autonomous: "#F59E0B",
+  cloud: "#71717A",
+  framework: "#F43F5E",
 };
 
-export const AGENT_COLORS: Record<AgentName, string> = {
+export const AGENT_COLORS: Record<string, string> = {
   opencode: "#38BDF8",
-  claude: "#F97316",
-  codex: "#A78BFA",
-  gemini: "#34D399",
+  "claude-code": "#F97316",
+  "codex-cli": "#A78BFA",
+  "gemini-cli": "#34D399",
 };
 
-export const AGENT_ORDER: AgentName[] = ["opencode", "claude", "codex", "gemini"];
+export function agentColor(agent: string): string {
+  const direct = AGENT_COLORS[agent];
+  if (direct) return direct;
+  const spec = SUPPORTED_AGENTS.find((a) => a.id === agent);
+  return spec ? (AGENT_CATEGORY_COLORS[spec.category] ?? "#71717A") : "#71717A";
+}
+export function agentLabel(agent: string): string {
+  return AGENT_LABELS[agent] ?? getAgentName(agent);
+}
+
+export const AGENT_ORDER: AgentId[] = ["opencode", "claude-code", "codex-cli", "gemini-cli"];
 
 interface MockDataShape {
   sessions: AgentSession[];
@@ -63,7 +96,7 @@ interface MockDataShape {
 }
 
 const data = mockData as unknown as MockDataShape;
-export const MOCK_SESSIONS: AgentSession[] = [...data.sessions].sort((a, b) =>
+export const MOCK_SESSIONS: AgentSession[] = normalizeSessions([...data.sessions]).sort((a, b) =>
   b.updatedAt.localeCompare(a.updatedAt),
 );
 const ALL_SESSIONS = MOCK_SESSIONS;
@@ -106,7 +139,7 @@ async function fetchLiveSessions(): Promise<AgentSession[]> {
         ? ((payload as { sessions: unknown[] }).sessions as AgentSession[])
         : null;
   if (!sessions) throw new Error("/api/sessions returned an unexpected shape");
-  return sortByUpdatedDesc(sessions as AgentSession[]);
+  return sortByUpdatedDesc(normalizeSessions(sessions as AgentSession[]));
 }
 
 /**
@@ -150,6 +183,89 @@ export async function refreshSessions(): Promise<LoadSessionsResult> {
   return { sessions, isDemoMode: false, source: "live" };
 }
 
+export interface AgentRegistryEntry {
+  id: AgentId;
+  name: string;
+  category: string;
+  adapter: string;
+  status: DetectionResult["status"];
+  installed: boolean;
+  capability: string;
+  detectedPaths: string[];
+  reason?: string;
+  sessionCount: number;
+  usageCount: number;
+  totalTokens: number;
+  costUsd: number;
+}
+
+/** Derive registry view from sessions when /api/agents is unavailable (demo/offline). */
+export function deriveAgentsFromSessions(sessions: AgentSession[]): AgentRegistryEntry[] {
+  const byAgent = new Map<string, AgentSession[]>();
+  for (const s of sessions) { const arr = byAgent.get(s.agent) ?? []; arr.push(s); byAgent.set(s.agent, arr); }
+  return SUPPORTED_AGENTS.map((spec) => {
+    const pool = byAgent.get(spec.id) ?? [];
+    const tokens = pool.reduce((sum, s) => sum + s.totalTokens.total, 0);
+    const cost = pool.reduce((sum, s) => sum + s.estimatedCostUsd, 0);
+    const active = pool.length > 0 && tokens > 0;
+    const cloud = spec.category === "cloud" || spec.id === "devin" || spec.id === "jules";
+    return {
+      id: spec.id, name: spec.name, category: spec.category, adapter: spec.adapter,
+      status: active ? "active" : cloud ? "cloud-only" : "not-installed",
+      installed: active, capability: active ? "full-replay-and-tokens" : "detection-only",
+      detectedPaths: [], sessionCount: pool.length, usageCount: pool.length, totalTokens: tokens, costUsd: cost,
+      ...(cloud ? { reason: "Cloud/web-only product; no local token ledger" } : {}),
+    } as AgentRegistryEntry;
+  });
+}
+
+export async function loadAgents(sessions?: AgentSession[]): Promise<AgentRegistryEntry[]> {
+  if (isDemoEnv) return deriveAgentsFromSessions(sessions ?? activeSessions);
+  try {
+    const res = await fetch("/api/agents");
+    if (!res.ok) throw new Error(`/api/agents failed: ${res.status}`);
+    const payload = await res.json() as { agents?: AgentRegistryEntry[] };
+    if (Array.isArray(payload.agents)) return payload.agents;
+    throw new Error("unexpected /api/agents shape");
+  } catch {
+    return deriveAgentsFromSessions(sessions ?? activeSessions);
+  }
+}
+
+/** Subscribe to SSE live updates; returns unsubscribe. No-op in demo mode. */
+export function subscribeLiveUpdates(onUpdate: () => void): () => void {
+  if (isDemoEnv || typeof EventSource === "undefined") return () => undefined;
+  let es: EventSource | null = null;
+  try {
+    es = new EventSource("/api/events");
+    es.onmessage = (ev) => {
+      try {
+        const data = JSON.parse(ev.data) as { type?: string };
+        if (data.type === "scan-complete") onUpdate();
+      } catch { /* ignore ping frames */ }
+    };
+    es.onerror = () => { /* browser retries automatically */ };
+  } catch { return () => undefined; }
+  return () => { try { es?.close(); } catch { /* ignore */ } };
+}
+
+/** Client-side provider inference mirroring server pricing (for filtering demo/local sessions without provider fields). */
+export function inferProviderLabel(model: string | undefined, explicit?: string | undefined): string {
+  if (explicit) return explicit.toLowerCase();
+  const m = (model ?? "").toLowerCase();
+  if (m.includes("claude")) return "anthropic";
+  if (m.includes("gpt") || m.includes("codex") || m.startsWith("o3") || m.startsWith("o4")) return "openai";
+  if (m.includes("gemini")) return "google";
+  if (m.includes("deepseek")) return "deepseek";
+  if (m.includes("qwen")) return "alibaba";
+  if (m.includes("kimi") || m.includes("moonshot")) return "moonshot";
+  if (m.includes("llama") || m.includes("muse")) return "meta";
+  if (m.includes("mistral") || m.includes("codestral")) return "mistral";
+  if (m.includes("grok")) return "xai";
+  if (m.includes("nova")) return "amazon";
+  return "";
+}
+
 /** Default selected session: one with a context spike, else the largest, else newest. */
 export function pickInitialSessionId(sessions: AgentSession[]): string {
   const spikeSession = sessions.find((s) => {
@@ -170,7 +286,7 @@ export function pickInitialSessionId(sessions: AgentSession[]): string {
 
 function dateRangeStart(dateRange: DateRangeFilter, anchorIso: string): number | null {
   if (dateRange === "all") return null;
-  const days = dateRange === "7d" ? 7 : 30;
+  const days = dateRange === "7d" ? 7 : dateRange === "90d" ? 90 : 30;
   return new Date(anchorIso).getTime() - days * 24 * 60 * 60 * 1000;
 }
 
@@ -183,12 +299,26 @@ function matchesDateRange(session: AgentSession, dateRange: DateRangeFilter, anc
 export function getSessions(filters: SessionFilters = {}, source?: AgentSession[]): AgentSession[] {
   const pool = source ?? activeSessions;
   const anchorIso = getAnchorIso(pool);
-  const agent = filters.agent ?? "all";
+  const agentRaw = filters.agent ?? "all";
+  const agent = agentRaw === "all" ? "all" : (normalizeLegacyAgentId(String(agentRaw)) ?? String(agentRaw));
   const dateRange = filters.dateRange ?? "all";
   const query = (filters.query ?? "").trim().toLowerCase();
+  const modelQ = (filters.model ?? "").trim().toLowerCase();
+  const providerQ = (filters.provider ?? "").trim().toLowerCase();
+  const accountingQ = (filters.accounting ?? "all").toString();
   return pool.filter((session) => {
-    if (agent !== "all" && session.agent !== agent) return false;
+    if (agent !== "all" && normalizeLegacyAgentId(session.agent) !== agent && session.agent !== agent) return false;
     if (!matchesDateRange(session, dateRange, anchorIso)) return false;
+    if (modelQ && modelQ !== "all" && !session.primaryModel.toLowerCase().includes(modelQ) && !session.messages.some((m) => (m.model ?? "").toLowerCase().includes(modelQ))) return false;
+    if (providerQ && providerQ !== "all") {
+      const prov = (session.provider ?? inferProviderLabel(session.primaryModel)).toLowerCase();
+      const msgProv = session.messages.some((m) => ((m.provider ?? inferProviderLabel(m.model ?? session.primaryModel)).toLowerCase() === providerQ));
+      if (prov !== providerQ && !msgProv) return false;
+    }
+    if (accountingQ && accountingQ !== "all") {
+      const acc = session.accounting ?? session.messages.find((m) => m.accounting)?.accounting ?? "provider-reported";
+      if (acc !== accountingQ && !session.messages.some((m) => m.accounting === accountingQ)) return false;
+    }
     if (query) {
       const haystack = `${session.title} ${session.projectPath} ${session.primaryModel}`.toLowerCase();
       if (!haystack.includes(query)) return false;
@@ -207,7 +337,7 @@ export function getAllSessions(source?: AgentSession[]): AgentSession[] {
 
 export interface ModelBreakdown {
   model: string;
-  agent: AgentName;
+  agent: AgentId;
   label: string;
   tokens: number;
   costUsd: number;
@@ -233,6 +363,8 @@ export interface ComputedOverviewStats extends OverviewStats {
   messageCount: number;
   agentCount: number;
   byModelBreakdown: ModelBreakdown[];
+  byAgentBreakdown: { agent: AgentId; name: string; tokens: number; costUsd: number; sessions: number }[];
+  byProviderBreakdown: { provider: string; tokens: number; costUsd: number; sessions: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; reasoningTokens: number }[];
 }
 
 function isoDateDaysBefore(anchorIso: string, daysAgo: number): string {
@@ -244,7 +376,7 @@ function isoDateDaysBefore(anchorIso: string, daysAgo: number): string {
 export function getOverviewStats(filters: SessionFilters = {}, source?: AgentSession[]): ComputedOverviewStats {
   const pool = source ?? activeSessions;
   const anchorIso = getAnchorIso(pool);
-  const sessions = getSessions({ agent: filters.agent ?? "all", dateRange: filters.dateRange ?? "all" }, pool);
+  const sessions = getSessions({ agent: filters.agent ?? "all", dateRange: filters.dateRange ?? "all", model: filters.model, provider: filters.provider, accounting: filters.accounting }, pool);
   const dateRange = filters.dateRange ?? "all";
 
   let input = 0;
@@ -255,9 +387,11 @@ export function getOverviewStats(filters: SessionFilters = {}, source?: AgentSes
   let totalTokens = 0;
   let estimatedCostUsd = 0;
   let messageCount = 0;
-  const agentsPresent = new Set<AgentName>();
+  const agentsPresent = new Set<AgentId>();
   const byDay = new Map<string, { tokens: number; sessions: number }>();
   const breakdown = new Map<string, ModelBreakdown>();
+  const byAgentMap = new Map<string, { agent: AgentId; name: string; tokens: number; costUsd: number; sessions: number }>();
+  const byProviderMap = new Map<string, { provider: string; tokens: number; costUsd: number; sessions: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; reasoningTokens: number }>();
 
   for (const session of sessions) {
     const t = session.totalTokens;
@@ -311,9 +445,16 @@ export function getOverviewStats(filters: SessionFilters = {}, source?: AgentSes
       row.reasoningCost += session.estimatedCostUsd * (t.reasoning / t.total);
     }
     breakdown.set(key, row);
+    const aRow = byAgentMap.get(session.agent) ?? { agent: session.agent, name: agentLabel(session.agent), tokens: 0, costUsd: 0, sessions: 0 };
+    aRow.tokens += t.total; aRow.costUsd += session.estimatedCostUsd; aRow.sessions += 1; byAgentMap.set(session.agent, aRow);
+    const prov = session.provider ?? inferProviderLabel(session.primaryModel) ?? "unknown";
+    const pRow = byProviderMap.get(prov) ?? { provider: prov || "unknown", tokens: 0, costUsd: 0, sessions: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 };
+    pRow.tokens += t.total; pRow.costUsd += session.estimatedCostUsd; pRow.sessions += 1;
+    pRow.inputTokens += t.input; pRow.outputTokens += t.output; pRow.cacheReadTokens += t.cacheRead; pRow.cacheWriteTokens += t.cacheWrite; pRow.reasoningTokens += t.reasoning;
+    byProviderMap.set(prov, pRow);
   }
 
-  const windowDays = dateRange === "7d" ? 7 : 30;
+  const windowDays = dateRange === "7d" ? 7 : dateRange === "90d" ? 90 : dateRange === "all" ? 30 : 30;
   const dailyActivity: OverviewStats["dailyActivity"] = [];
   for (let offset = windowDays - 1; offset >= 0; offset -= 1) {
     const date = isoDateDaysBefore(anchorIso, offset);
@@ -322,12 +463,15 @@ export function getOverviewStats(filters: SessionFilters = {}, source?: AgentSes
   }
 
   const byModelBreakdown = [...breakdown.values()].sort((a, b) => b.tokens - a.tokens);
+  const byAgentBreakdown = [...byAgentMap.values()].sort((a, b) => b.tokens - a.tokens);
+  const byProviderBreakdown = [...byProviderMap.values()].sort((a, b) => b.tokens - a.tokens);
   const denom = input + cacheRead + cacheWrite;
 
   return {
     totalTokens,
     cacheHitRate: denom > 0 ? cacheRead / denom : 0,
     estimatedCostUsd,
+    estCostUsd: estimatedCostUsd,
     totalSessions: sessions.length,
     dailyActivity,
     byModel: byModelBreakdown.map((row) => ({
@@ -336,6 +480,8 @@ export function getOverviewStats(filters: SessionFilters = {}, source?: AgentSes
       tokens: row.tokens,
       costUsd: row.costUsd,
     })),
+    byAgent: byAgentBreakdown.map((r) => ({ agent: r.agent, name: r.name, tokens: r.tokens, costUsd: r.costUsd, sessions: r.sessions, records: r.sessions })),
+    byProvider: byProviderBreakdown.map((r) => ({ ...r, records: r.sessions })),
     inputTokens: input,
     outputTokens: output,
     reasoningTokens: reasoning,
@@ -346,11 +492,32 @@ export function getOverviewStats(filters: SessionFilters = {}, source?: AgentSes
     messageCount,
     agentCount: agentsPresent.size,
     byModelBreakdown,
+    byAgentBreakdown,
+    byProviderBreakdown,
   };
 }
 
 export function turnCount(session: AgentSession): number {
   return session.messages.filter((m) => m.role === "assistant").length;
+}
+
+/** Bucket sessions into day/week/month series for the Overview granularity toggle. */
+export function getTimeSeriesBuckets(sessions: AgentSession[], granularity: GranularityFilter): { date: string; bucket: string; tokens: number; sessions: number; input: number; output: number; cacheRead: number; reasoning: number; costUsd: number }[] {
+  const map = new Map<string, { date: string; bucket: string; tokens: number; sessions: number; input: number; output: number; cacheRead: number; reasoning: number; costUsd: number }>();
+  for (const s of sessions) {
+    const d = new Date(s.startedAt);
+    let date: string; let bucket: string;
+    if (granularity === "month") { date = s.startedAt.slice(0, 7) + "-01"; bucket = s.startedAt.slice(0, 7); }
+    else if (granularity === "week") {
+      const day = (d.getUTCDay() + 6) % 7;
+      const monday = new Date(d); monday.setUTCDate(d.getUTCDate() - day);
+      date = monday.toISOString().slice(0, 10); bucket = date;
+    } else { date = s.startedAt.slice(0, 10); bucket = date; }
+    const e = map.get(bucket) ?? { date, bucket, tokens: 0, sessions: 0, input: 0, output: 0, cacheRead: 0, reasoning: 0, costUsd: 0 };
+    e.tokens += s.totalTokens.total; e.sessions += 1; e.input += s.totalTokens.input; e.output += s.totalTokens.output; e.cacheRead += s.totalTokens.cacheRead; e.reasoning += s.totalTokens.reasoning; e.costUsd += s.estimatedCostUsd;
+    map.set(bucket, e);
+  }
+  return [...map.values()].sort((a, b) => a.bucket.localeCompare(b.bucket));
 }
 
 /** Turn number (1-based, counting assistant turns) for a message; user turns map to the upcoming assistant turn. */

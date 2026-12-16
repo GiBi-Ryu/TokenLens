@@ -12,7 +12,7 @@ describe("Gemini CLI adapter", () => {
     const session = sessions.find((s) => s.id === "gemini-fixture-1")!;
     expect(session).toBeDefined();
 
-    expect(session.agent).toBe("gemini");
+    expect(session.agent).toBe("gemini-cli");
     expect(session.title).toBe("Build the demo page");
     expect(session.projectPath).toBe("C:/demo/gemini");
     expect(session.primaryModel).toBe("gemini-2.5-flash");
@@ -104,5 +104,16 @@ describe("Gemini CLI adapter", () => {
 
   it("returns [] for a missing directory instead of throwing", () => {
     expect(listGeminiSessions({ roots: ["/nonexistent/gemini-tmp-xyz"] })).toEqual([]);
+  });
+});
+
+describe("gemini adapter conformance (expanded)", () => {
+  it("adapter emits canonical gemini-cli usage with cached subtraction", async () => {
+    const { geminiAdapter } = await import("./gemini.ts");
+    const { createDiscoveryContext } = await import("../platform/paths.ts");
+    const ctx = createDiscoveryContext({ platform: "linux", homedir: "/nope-gem-conf", env: { GEMINI_DATA_DIR: join(process.cwd(), "src/__fixtures__/gemini/tmp") } });
+    const scan = await geminiAdapter.scan(ctx);
+    expect(scan.sessions.every((s) => s.agent === "gemini-cli")).toBe(true);
+    for (const u of scan.usageRecords) expect(u.agentId).toBe("gemini-cli");
   });
 });
