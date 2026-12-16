@@ -29,8 +29,8 @@ export function AgentsStatusModal({ agents, onClose, onSelectAgent }: Props) {
   const activeCount = grouped.get("active")?.length ?? 0;
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 py-10" role="dialog" aria-modal="true" aria-label="Agents registry" onClick={onClose}>
-      <div className="flex max-h-[85vh] w-full max-w-[760px] flex-col rounded-lg border border-line-strong bg-card shadow-[0_16px_40px_rgba(0,0,0,0.6)]" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-center justify-between border-b border-line px-4 py-3">
+      <div className="flex flex-col max-h-[82vh] overflow-hidden w-full max-w-[760px] rounded-lg border border-line-strong bg-card shadow-[0_16px_40px_rgba(0,0,0,0.6)]" onClick={(e) => e.stopPropagation()}>
+        <div className="flex shrink-0 items-center justify-between border-b border-line px-4 py-3">
           <div>
             <h2 className="text-[15px] font-medium text-primary-text">Agents registry</h2>
             <p className="text-[12px] text-muted-text tabular-nums">{activeCount} active / 53 recognized · local-first, read-only</p>
@@ -39,18 +39,18 @@ export function AgentsStatusModal({ agents, onClose, onSelectAgent }: Props) {
             <X size={15} strokeWidth={1.5} />
           </button>
         </div>
-        <div className="flex gap-1 overflow-x-auto border-b border-line bg-well px-3 py-2" role="tablist" aria-label="Agent status groups">
+        <div className="scroll-thin flex shrink-0 gap-1 overflow-x-auto overflow-y-hidden border-b border-line bg-well px-3 py-2" role="tablist" aria-label="Agent status groups">
           {GROUPS.map((g) => {
             const count = grouped.get(g.key)?.length ?? 0;
             const active = group === g.key;
             return (
-              <button key={g.key} type="button" role="tab" aria-selected={active} onClick={() => setGroup(g.key)} className={`shrink-0 rounded px-2.5 py-1 text-[12px] ${active ? "bg-hover font-medium text-primary-text" : "text-secondary-text hover:text-primary-text"}`}>
+              <button key={g.key} type="button" role="tab" aria-selected={active} onClick={() => setGroup(g.key)} className={`shrink-0 whitespace-nowrap rounded px-3 py-2 text-[12px] leading-4 ${active ? "bg-hover font-medium text-primary-text" : "text-secondary-text hover:text-primary-text"}`}>
                 {g.label} <span className="text-muted-text tabular-nums">({count})</span>
               </button>
             );
           })}
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto p-3">
+        <div className="scroll-thin min-h-0 flex-1 overflow-y-auto p-3">
           {visible.length === 0 ? (
             <p className="px-2 py-8 text-center text-[13px] text-muted-text">No agents in this group.</p>
           ) : (
@@ -79,7 +79,7 @@ export function AgentsStatusModal({ agents, onClose, onSelectAgent }: Props) {
             </ul>
           )}
         </div>
-        <div className="border-t border-line px-4 py-2.5 text-[11px] text-muted-text">
+        <div className="shrink-0 border-t border-line px-4 py-2.5 text-[11px] text-muted-text">
           Detected–unavailable agents are installed locally but expose no trustworthy local token ledger; TokenLens never fabricates counts or scrapes cloud accounts. Dot: <span className="inline-block h-2 w-2 rounded-full align-middle" style={{ backgroundColor: agentColor("opencode") }} aria-hidden="true" /> category color (see DESIGN.md).
         </div>
       </div>
