@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "description": "Local coding-agent session and token visualizer",
+  "bin": {
+    "tokenlens": "./dist/cli.mjs"
+  },
   "workspaces": [
     "shared",
     "web",
@@ -12,7 +15,11 @@
     "dev": "concurrently -n web,server -c blue,magenta --kill-others-on-fail \"npm run dev:web\" \"npm run dev:server\"",
     "dev:web": "npm run dev --workspace @tokenlens/web",
     "dev:server": "npm run dev --workspace @tokenlens/server",
-    "build": "npm run build --workspaces --if-present",
+    "build": "npm run build:web && npm run build:cli",
+    "build:web": "npm run build --workspace=@tokenlens/web -- --outDir ../dist/web --emptyOutDir",
+    "build:cli": "node scripts/build.mjs",
+    "build:server": "npm run build:cli",
+    "start": "node dist/cli.mjs",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspace=@tokenlens/server"
   },
@@ -21,6 +28,7 @@
   },
   "devDependencies": {
     "concurrently": "^10.1.0",
+    "esbuild": "^0.28.2",
     "typescript": "^7.0.2"
   }
 }

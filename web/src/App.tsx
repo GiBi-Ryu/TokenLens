@@ -14,8 +14,10 @@ import {
   isDemoEnv,
   loadAgents,
   loadSessions,
+  loadServerCapabilities,
   pickInitialSessionId,
   refreshSessions,
+  stopServer,
   subscribeLiveUpdates,
   deriveAgentsFromSessions,
   type AccountingFilter,
@@ -55,6 +57,37 @@ export default function App() {
   const [providerFilter, setProviderFilter] = useState("all");
   const [accountingFilter, setAccountingFilter] = useState<AccountingFilter>("all");
   const [livePulse, setLivePulse] = useState(false);
+  const [canShutdown, setCanShutdown] = useState(false);
+  const [stoppingServer, setStoppingServer] = useState(false);
+  const [serverStopped, setServerStopped] = useState(false);
+
+  // CLI daemon mode advertises POST /api/shutdown via /api/health; dev
+  // mode (npm run dev) and demo-env never do, so the button stays hidden.
+  useEffect(() => {
+    if (isDemoEnv) return;
+    let cancelled = false;
+    void loadServerCapabilities().then((caps) => {
+      if (!cancelled) setCanShutdown(caps.canShutdown);
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, []);
+
+  const handleStopServer = useCallback(async () => {
+    if (stoppingServer || serverStopped) return;
+    setStoppingServer(true);
+    let stopped = false;
+    try {
+      await stopServer();
+      stopped = true;
+    } catch (e) {
+      // The daemon closes right after responding; a dropped connection
+      // here still means it is stopping. An explicit HTTP refusal does not.
+      stopped = !(e instanceof Error && e.message.startsWith("/api/shutdown failed"));
+    } finally {
+      setStoppingServer(false);
+    }
+    if (stopped) setServerStopped(true);
+  }, [stoppingServer, serverStopped]);
 
   // Load live sessions on startup (skipped in demo env; loadSessions itself
   // falls back to mock data when the API is unreachable).
@@ -154,6 +187,22 @@ export default function App() {
     return () => document.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  if (serverStopped) {
+    return (
+      <div className="min-h-screen bg-canvas font-sans text-primary-text">
+        <main className="mx-auto flex w-full max-w-[1440px] px-4 py-6 sm:px-6">
+          <div className="flex w-full flex-col items-center justify-center gap-2 rounded-lg border border-line bg-card px-6 py-16 text-center">
+            <p className="text-[15px] font-medium text-primary-text">TokenLens server stopped</p>
+            <p className="max-w-md text-[13px] leading-5 text-muted-text">
+              The background server has shut down cleanly. You can close this tab, and run
+              {" "}<span className="font-mono text-secondary-text">tokenlens</span> whenever you want to start it again.
+            </p>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-canvas font-sans text-primary-text">
       <Navbar
@@ -171,6 +220,8 @@ export default function App() {
         activeAgentCount={activeAgentCount}
         onOpenAgents={() => setAgentsOpen(true)}
         livePulse={livePulse}
+        onStopServer={canShutdown ? handleStopServer : undefined}
+        stoppingServer={stoppingServer}
       />
       {loading ? (
         <main className="mx-auto flex w-full max-w-[1440px] px-4 py-6 sm:px-6">

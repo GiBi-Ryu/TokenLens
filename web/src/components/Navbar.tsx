@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, RefreshCw, Search } from "lucide-react";
+import { Check, ChevronDown, Power, RefreshCw, Search } from "lucide-react";
 import {
   AGENT_ORDER,
   AGENT_SHORT_LABELS,
@@ -35,6 +35,9 @@ interface NavbarProps {
   activeAgentCount?: number | undefined;
   onOpenAgents?: (() => void) | undefined;
   livePulse?: boolean;
+  /** Stop the background daemon (CLI mode only; hidden in dev/demo-env). */
+  onStopServer?: (() => void) | undefined;
+  stoppingServer?: boolean;
 }
 
 export function Navbar({
@@ -52,10 +55,49 @@ export function Navbar({
   activeAgentCount,
   onOpenAgents,
   livePulse = false,
+  onStopServer,
+  stoppingServer = false,
 }: NavbarProps) {
   const [dateOpen, setDateOpen] = useState(false);
+  const [stopArmed, setStopArmed] = useState(false);
+  const stopTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dateRef = useRef<HTMLDivElement>(null);
   const activeDateLabel = DATE_OPTIONS.find((o) => o.value === dateRange)?.label ?? "All Time";
+
+  useEffect(() => () => {
+    if (stopTimer.current) clearTimeout(stopTimer.current);
+  }, []);
+
+  const handleStopClick = () => {
+    if (!onStopServer || stoppingServer) return;
+    if (!stopArmed) {
+      setStopArmed(true);
+      if (stopTimer.current) clearTimeout(stopTimer.current);
+      stopTimer.current = setTimeout(() => setStopArmed(false), 3_000);
+      return;
+    }
+    if (stopTimer.current) clearTimeout(stopTimer.current);
+    setStopArmed(false);
+    onStopServer();
+  };
+
+  const stopButton = onStopServer ? (
+    <button
+      type="button"
+      onClick={handleStopClick}
+      disabled={stoppingServer}
+      aria-label="Stop TokenLens server"
+      title={stopArmed ? "Click again to stop the TokenLens server" : "Stop the background TokenLens server"}
+      className={`hidden h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-60 md:inline-flex ${
+        stopArmed
+          ? "border-line-strong bg-hover text-err"
+          : "border-line bg-well text-secondary-text hover:bg-hover hover:text-primary-text"
+      }`}
+    >
+      <Power size={14} strokeWidth={1.5} aria-hidden="true" />
+      <span>{stoppingServer ? "Stopping…" : stopArmed ? "Confirm stop" : "Stop Server"}</span>
+    </button>
+  ) : null;
 
   useEffect(() => {
     if (!dateOpen) return;
@@ -212,10 +254,13 @@ export function Navbar({
           </button>
 
           {isDemoMode ? (
-            <span className="hidden h-8 items-center gap-1.5 rounded-lg border border-line bg-well px-2.5 text-[12px] text-secondary-text sm:inline-flex">
-              <span className="h-1.5 w-1.5 rounded-full bg-warn" aria-hidden="true" />
-              <span>Demo Mode</span>
-            </span>
+            <>
+              <span className="hidden h-8 items-center gap-1.5 rounded-lg border border-line bg-well px-2.5 text-[12px] text-secondary-text sm:inline-flex">
+                <span className="h-1.5 w-1.5 rounded-full bg-warn" aria-hidden="true" />
+                <span>Demo Mode</span>
+              </span>
+              {stopButton}
+            </>
           ) : (
             <>
               <span className="hidden h-8 items-center gap-1.5 rounded-lg border border-line bg-well px-2.5 text-[12px] text-secondary-text sm:inline-flex">
@@ -238,6 +283,7 @@ export function Navbar({
                   />
                 </button>
               )}
+              {stopButton}
             </>
           )}
         </div>

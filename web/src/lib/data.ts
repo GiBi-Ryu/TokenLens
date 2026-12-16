@@ -143,11 +143,84 @@ async function fetchLiveSessions(): Promise<AgentSession[]> {
 }
 
 /**
- * Load sessions on app startup. Demo env skips the fetch; a failed fetch
- * falls back to mock data with `isDemoMode === true`.
+ * Server capabilities from `GET /api/health` (production CLI mode).
+ * `demoMode` mirrors a `--demo` daemon, which deliberately does not scan
+ * real agent logs on the server; the bundled mock dataset is substituted
+ * here, in the web layer only. `canShutdown` gates the dashboard's
+ * subtle Stop Server button (daemon mode only; never in `npm run dev`).
+ */
+export interface ServerCapabilities {
+  canShutdown: boolean;
+  demoMode: boolean;
+  mode?: string | undefined;
+  version?: string | undefined;
+}
+
+let cachedCapabilities: ServerCapabilities | null = null;
+let capabilitiesPromise: Promise<ServerCapabilities> | null = null;
+
+export async function loadServerCapabilities(): Promise<ServerCapabilities> {
+  if (isDemoEnv) return { canShutdown: false, demoMode: true, mode: "demo" };
+  if (cachedCapabilities) return cachedCapabilities;
+  if (capabilitiesPromise) return capabilitiesPromise;
+  capabilitiesPromise = (async (): Promise<ServerCapabilities> => {
+    try {
+      const response = await fetch("/api/health");
+      if (!response.ok) throw new Error(`/api/health failed: ${response.status}`);
+      const payload = await response.json() as {
+        canShutdown?: unknown;
+        allowShutdown?: unknown;
+        demoMode?: unknown;
+        mode?: unknown;
+        version?: unknown;
+      };
+      const caps: ServerCapabilities = {
+        canShutdown: payload.canShutdown === true || payload.allowShutdown === true,
+        demoMode: payload.demoMode === true || payload.mode === "demo",
+        ...(typeof payload.mode === "string" ? { mode: payload.mode } : {}),
+        ...(typeof payload.version === "string" ? { version: payload.version } : {}),
+      };
+      cachedCapabilities = caps;
+      return caps;
+    } catch {
+      capabilitiesPromise = null;
+      return { canShutdown: false, demoMode: false };
+    }
+  })();
+  return capabilitiesPromise;
+}
+
+/**
+ * Ask the local daemon to shut down (`POST /api/shutdown`). In CLI daemon
+ * mode the server accepts the same-origin custom header sent here (a
+ * cross-origin page cannot set it without a CORS preflight, which the
+ * server never grants); a shutdown-token meta tag is honoured if present.
+ * Throws on refusal so callers can keep the dashboard on screen.
+ */
+export async function stopServer(): Promise<void> {
+  if (isDemoEnv) throw new Error("Cannot stop the server in demo mode");
+  const headers: Record<string, string> = { "x-tokenlens-request": "1" };
+  if (typeof document !== "undefined") {
+    const token = document.querySelector('meta[name="tokenlens-shutdown-token"]')?.getAttribute("content");
+    if (token) headers["X-TokenLens-Shutdown"] = token;
+  }
+  const response = await fetch("/api/shutdown", { method: "POST", headers });
+  if (!response.ok) throw new Error(`/api/shutdown failed: ${response.status}`);
+}
+
+/**
+ * Load sessions on app startup. Demo env (or a `--demo` daemon) skips the
+ * live fetch; a failed fetch falls back to mock data with
+ * `isDemoMode === true`.
  */
 export async function loadSessions(): Promise<LoadSessionsResult> {
   if (isDemoEnv) {
+    isDemoMode = true;
+    activeSessions = [...ALL_SESSIONS];
+    return { sessions: activeSessions, isDemoMode: true, source: "demo" };
+  }
+  const caps = await loadServerCapabilities();
+  if (caps.demoMode) {
     isDemoMode = true;
     activeSessions = [...ALL_SESSIONS];
     return { sessions: activeSessions, isDemoMode: true, source: "demo" };
@@ -171,6 +244,12 @@ export async function loadSessions(): Promise<LoadSessionsResult> {
  */
 export async function refreshSessions(): Promise<LoadSessionsResult> {
   if (isDemoEnv) {
+    isDemoMode = true;
+    activeSessions = [...ALL_SESSIONS];
+    return { sessions: activeSessions, isDemoMode: true, source: "demo" };
+  }
+  const caps = await loadServerCapabilities();
+  if (caps.demoMode) {
     isDemoMode = true;
     activeSessions = [...ALL_SESSIONS];
     return { sessions: activeSessions, isDemoMode: true, source: "demo" };
@@ -221,6 +300,8 @@ export function deriveAgentsFromSessions(sessions: AgentSession[]): AgentRegistr
 
 export async function loadAgents(sessions?: AgentSession[]): Promise<AgentRegistryEntry[]> {
   if (isDemoEnv) return deriveAgentsFromSessions(sessions ?? activeSessions);
+  const caps = await loadServerCapabilities().catch(() => null);
+  if (caps?.demoMode) return deriveAgentsFromSessions(sessions ?? activeSessions);
   try {
     const res = await fetch("/api/agents");
     if (!res.ok) throw new Error(`/api/agents failed: ${res.status}`);

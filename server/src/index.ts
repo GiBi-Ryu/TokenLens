@@ -1,89 +1,111 @@
-import { createServer, type ServerResponse } from "node:http";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { readFile, stat } from "node:fs/promises";
+import { createServer, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AgentSession, DetectionResult, OverviewStats } from "@tokenlens/shared";
 import { SUPPORTED_AGENTS, normalizeLegacyAgentId, getAgentName } from "@tokenlens/shared";
 import { scanAllAdapters, type SourceStatus } from "./adapters/index.ts";
 import { discoverOpenCodeDb } from "./adapters/opencode.ts";
-import { createDiscoveryContext, tokenLensIndexDbPath } from "./platform/paths.ts";
+import { createDiscoveryContext, tokenLensIndexDbPath, type DiscoveryContext } from "./platform/paths.ts";
 import { IndexDb } from "./storage/index-db.ts";
 import { BackgroundWatcher } from "./scanner/watcher.ts";
 import type { ScanCursor } from "./adapters/types.ts";
+import {
+  TOKENLENS_VERSION,
+  removeDaemonState,
+  writeDaemonState,
+  type DaemonMode,
+} from "./daemon.ts";
 
 /**
  * TokenLens local server. Binds 127.0.0.1 only. All source adapters are
  * strictly read-only; the only DB written is TokenLens's own index cache.
  * Decoupled from shared/mock-data.json.
+ *
+ * `startServer()` is the reusable production entry point used by the CLI
+ * (`dist/cli.mjs`): it can serve the built web app from `staticDir` (or a
+ * `staticAssetResolver` hook for a future embedded-assets build), run in
+ * demo mode without scanning real agent logs, and accept an authenticated
+ * `POST /api/shutdown` when `allowShutdown` is set (daemon/CLI mode).
+ *
+ * Running this file directly (`tsx watch src/index.ts`, i.e. `npm run dev`)
+ * keeps the original behaviour: API only on 127.0.0.1:8787, Vite serves the
+ * web app on :5173, and shutdown is signal-only (no HTTP shutdown route).
  */
-const HOST = "127.0.0.1";
-const PORT = Number.parseInt(process.env.TOKENLENS_PORT ?? process.env.PORT ?? "8787", 10);
-const LISTEN_PORT = Number.isFinite(PORT) && PORT > 0 ? PORT : 8787;
 
-const ctx = createDiscoveryContext();
-const indexDbPath = process.env.TOKENLENS_INDEX_DB?.trim() || tokenLensIndexDbPath(ctx);
-let indexDb: IndexDb | null = null;
-try { indexDb = new IndexDb(indexDbPath); } catch (e) {
-  console.error(`TokenLens index DB unavailable (${indexDbPath}): ${e instanceof Error ? e.message : String(e)}`);
-  indexDb = null;
+export { TOKENLENS_VERSION };
+
+export interface StartServerOptions {
+  port?: number | undefined;
+  host?: string | undefined;
+  staticDir?: string | undefined;
+  staticAssetResolver?: ((urlPath: string) => { content: Buffer; contentType: string } | null) | undefined;
+  demoMode?: boolean | undefined;
+  dataDir?: string | undefined;
+  indexDbPath?: string | undefined;
+  pollMs?: number | undefined;
+  allowShutdown?: boolean | undefined;
+  shutdownToken?: string | undefined;
+  version?: string | undefined;
+  onShutdown?: (() => void | Promise<void>) | undefined;
+  stateDir?: string | undefined;
+  homeDir?: string | undefined;
+  installSignalHandlers?: boolean | undefined;
 }
 
-let cachedDetections: DetectionResult[] = [];
-let cachedSources: SourceStatus[] = [];
-let lastScanAt = "";
-let scanning: Promise<unknown> | null = null;
-const sseClients = new Set<ServerResponse>();
-
-function broadcast(event: Record<string, unknown>): void {
-  const payload = `data: ${JSON.stringify(event)}\n\n`;
-  for (const res of [...sseClients]) {
-    try { res.write(payload); } catch { sseClients.delete(res); }
-  }
+export interface StartedServer {
+  server: Server;
+  httpServer: Server;
+  host: string;
+  port: number;
+  url: string;
+  address: () => AddressInfo | string | null;
+  indexDbPath: string;
+  indexDb: IndexDb | null;
+  version: string;
+  demoMode: boolean;
+  allowShutdown: boolean;
+  shutdownToken: string | undefined;
+  closed: Promise<void>;
+  close: (callback?: () => void) => Promise<void>;
+  shutdown: (callback?: () => void) => Promise<void>;
+  stop: (callback?: () => void) => Promise<void>;
 }
 
-async function runScan(full = false): Promise<{ changed: boolean; totalUsageRecords: number; totalSessions: number }> {
-  if (scanning) return scanning as Promise<{ changed: boolean; totalUsageRecords: number; totalSessions: number }>;
-  const p = (async () => {
-    const before = indexDb ? indexDb.counts() : { usage: 0, sessions: 0 };
-    const previousCursors: Record<string, ScanCursor> = full || !indexDb ? {} : indexDb.getAllCursors();
-    if (full && indexDb) { try { indexDb.clearCursors(); } catch { /* ignore */ } }
-    const result = await scanAllAdapters(ctx, previousCursors);
-    cachedDetections = result.detections;
-    cachedSources = result.sources;
-    lastScanAt = new Date().toISOString();
-    if (indexDb) {
-      try {
-        indexDb.upsertUsage(result.usageRecords);
-        indexDb.upsertSessions(result.sessions);
-        indexDb.setCursors(result.cursors);
-        const totals = indexDb.agentTotals();
-        for (const d of result.detections) {
-          const sessCount = result.sessions.filter((s) => s.agent === d.agentId).length;
-          const usageCount = result.usageRecords.filter((u) => u.agentId === d.agentId).length;
-          void totals;
-          indexDb.upsertAgentStatus(d, sessCount, usageCount);
-        }
-      } catch (e) {
-        console.error(`Index upsert failed: ${e instanceof Error ? e.message : String(e)}`);
-      }
-    }
-    const after = indexDb ? indexDb.counts() : { usage: result.usageRecords.length, sessions: result.sessions.length };
-    const changed = after.usage !== before.usage || after.sessions !== before.sessions || full;
-    return { changed, totalUsageRecords: after.usage, totalSessions: after.sessions };
-  })();
-  scanning = p;
-  try { return await p; } finally { scanning = null; }
-}
+export type ServerHandle = StartedServer;
 
-const watcher = new BackgroundWatcher({
-  scan: (full) => runScan(full),
-  pollMs: Number(process.env.TOKENLENS_POLL_MS ?? "10000") || 0,
-  onUpdate: (info) => {
-    broadcast({ type: "scan-complete", revision: watcher.revision, lastScanAt: info.at, totalSessions: info.totalSessions, totalUsageRecords: info.totalUsageRecords });
-  },
-});
+const STATIC_CONTENT_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".avif": "image/avif",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".txt": "text/plain; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+  ".wasm": "application/wasm",
+};
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  const payload = JSON.stringify(body);
-  res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
-  res.end(payload);
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
 }
 
 function filterParams(url: URL) {
@@ -97,14 +119,6 @@ function filterParams(url: URL) {
     q: url.searchParams.get("q") ?? undefined,
     granularity: (url.searchParams.get("granularity") === "week" || url.searchParams.get("granularity") === "month" ? url.searchParams.get("granularity") : "day") as "day" | "week" | "month",
   };
-}
-
-function getSessionsFromDb(url: URL): AgentSession[] {
-  if (indexDb) {
-    const f = filterParams(url);
-    return indexDb.listSessions({ agent: f.agent, model: f.model, provider: f.provider, accounting: f.accounting, from: f.from, to: f.to, q: f.q });
-  }
-  return [];
 }
 
 function computeOverviewFallback(sessions: AgentSession[]): OverviewStats {
@@ -131,166 +145,577 @@ function computeOverviewFallback(sessions: AgentSession[]): OverviewStats {
   };
 }
 
-const server = createServer(async (req, res) => {
-  try {
-    const url = new URL(req.url ?? "/", `http://${HOST}:${LISTEN_PORT}`);
-    const path = url.pathname;
-    const method = req.method ?? "GET";
-
-    if (path === "/api/events") {
-      if (method !== "GET") { sendJson(res, 405, { error: "Method not allowed" }); return; }
-      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
-      res.write(`data: ${JSON.stringify({ type: "connected", revision: watcher.revision, lastScanAt })}\n\n`);
-      sseClients.add(res);
-      const keepAlive = setInterval(() => { try { res.write(": ping\n\n"); } catch { /* ignore */ } }, 25_000);
-      if (typeof keepAlive === "object" && keepAlive && "unref" in keepAlive) (keepAlive as { unref: () => void }).unref();
-      req.on("close", () => { clearInterval(keepAlive); sseClients.delete(res); });
-      return;
-    }
-
-    if (path === "/api/refresh") {
-      if (method !== "POST") { sendJson(res, 405, { error: "Method not allowed for /api/refresh (use POST)" }); return; }
-      const counts = indexDb ? indexDb.counts() : { usage: 0, sessions: 0 };
-      void counts;
-      const full = url.searchParams.get("full") === "true";
-      const result = await runScan(full);
-      sendJson(res, 200, {
-        ok: true, count: result.totalSessions, sessionCount: result.totalSessions,
-        totalUsageRecords: result.totalUsageRecords, sources: cachedSources, detections: cachedDetections,
-        opencodeDbPath: cachedSources.find((s) => s.agent === "opencode")?.path ?? null,
-        refreshedAt: lastScanAt, lastScanAt,
-      });
-      return;
-    }
-
-    if (method !== "GET" && method !== "HEAD") { sendJson(res, 405, { error: "Method not allowed (read-only server)" }); return; }
-
-    const countsNow = indexDb ? indexDb.counts() : { usage: 0, sessions: 0 };
-
-    if (path === "/health" || path === "/api/health") {
-      const opencode = cachedSources.find((s) => s.agent === "opencode");
-      sendJson(res, 200, {
-        ok: true, mode: "local", service: "tokenlens-server", host: HOST, port: LISTEN_PORT,
-        indexDbPath, lastScanAt: lastScanAt || null,
-        totalUsageRecords: countsNow.usage, totalSessions: countsNow.sessions,
-        sessionCount: countsNow.sessions,
-        opencodeDbPath: opencode?.path ?? discoverOpenCodeDb({ homeDir: ctx.homedir, env: ctx.env as NodeJS.ProcessEnv, usersRootDir: ctx.wslUsersRoot }).dbPath,
-        opencodeDbSource: discoverOpenCodeDb({ homeDir: ctx.homedir, env: ctx.env as NodeJS.ProcessEnv, usersRootDir: ctx.wslUsersRoot }).source,
-        sources: cachedSources, agents: cachedDetections, detections: cachedDetections, sourcesList: cachedDetections,
-        cachedAt: lastScanAt || null,
-      });
-      return;
-    }
-
-    if (path === "/api/agents") {
-      const totals = indexDb ? indexDb.agentTotals() : new Map<string, { tokens: number; costUsd: number }>();
-      const agents = SUPPORTED_AGENTS.map((spec) => {
-        const det = cachedDetections.find((d) => d.agentId === spec.id);
-        const sessionsForAgent = indexDb ? indexDb.listSessions({ agent: spec.id }).length : 0;
-        const usageCount = indexDb ? indexDb.countUsage({ agent: spec.id }) : 0;
-        const t = totals.get(spec.id) ?? { tokens: 0, costUsd: 0 };
-        return {
-          id: spec.id, name: spec.name, category: spec.category, adapter: spec.adapter,
-          status: det?.status ?? "not-installed", installed: det?.installed ?? false,
-          capability: det?.capability ?? "detection-only",
-          detectedPaths: det?.detectedPaths ?? [], ...(det?.reason ? { reason: det.reason } : {}), ...(det?.versionHint ? { versionHint: det.versionHint } : {}),
-          sessionCount: sessionsForAgent, usageCount, totalTokens: t.tokens, costUsd: t.costUsd, tokens: t.tokens,
-        };
-      });
-      sendJson(res, 200, { agents, detections: cachedDetections, sources: cachedDetections, count: agents.length, activeCount: agents.filter((a) => a.status === "active").length });
-      return;
-    }
-
-    if (path === "/api/usage") {
-      const f = filterParams(url);
-      const limitRaw = Number.parseInt(url.searchParams.get("limit") ?? "5000", 10);
-      const offsetRaw = Number.parseInt(url.searchParams.get("offset") ?? "0", 10);
-      const usage = indexDb ? indexDb.queryUsage({ agent: f.agent, model: f.model, provider: f.provider, accounting: f.accounting, from: f.from, to: f.to, limit: Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 50000) : 5000, offset: Number.isFinite(offsetRaw) && offsetRaw > 0 ? offsetRaw : 0 }) : [];
-      const total = indexDb ? indexDb.countUsage({ agent: f.agent, model: f.model, provider: f.provider, accounting: f.accounting, from: f.from, to: f.to }) : usage.length;
-      sendJson(res, 200, { usage, records: usage, count: usage.length, total });
-      return;
-    }
-
-    if (path === "/api/overview") {
-      const f = filterParams(url);
-      let overview: OverviewStats;
-      if (indexDb && indexDb.counts().usage > 0) {
-        overview = indexDb.overview({ agent: f.agent, model: f.model, provider: f.provider, accounting: f.accounting, from: f.from, to: f.to, granularity: f.granularity });
-        // totalSessions should reflect filtered sessions when filters present
-        if (f.agent || f.model || f.provider || f.accounting || f.from || f.to) {
-          overview.totalSessions = indexDb.listSessions({ agent: f.agent, model: f.model, provider: f.provider, accounting: f.accounting, from: f.from, to: f.to }).length;
-        }
-      } else {
-        overview = computeOverviewFallback(getSessionsFromDb(url));
-      }
-      sendJson(res, 200, overview);
-      return;
-    }
-
-    if (path === "/api/sessions") {
-      const sessions = getSessionsFromDb(url);
-      sendJson(res, 200, {
-        sessions, count: sessions.length, sessionCount: sessions.length,
-        sources: cachedSources,
-        opencodeDbPath: cachedSources.find((s) => s.agent === "opencode")?.path ?? null,
-      });
-      return;
-    }
-
-    const sessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(path);
-    if (sessionMatch) {
-      const id = decodeURIComponent(sessionMatch[1] ?? "");
-      let session: AgentSession | null = null;
-      if (indexDb) {
-        session = indexDb.getSession(id);
-        if (!session && id.includes(":")) {
-          const [a, ...rest] = id.split(":");
-          const norm = normalizeLegacyAgentId(a ?? "");
-          if (norm) session = indexDb.getSession(`${norm}:${rest.join(":")}`);
-        }
-      }
-      if (!session) {
-        // fallback: search by raw id among cached list
-        const all = indexDb ? indexDb.listSessions({}) : [];
-        session = all.find((s) => s.id === id) ?? null;
-      }
-      if (!session) { sendJson(res, 404, { error: "Session not found" }); return; }
-      sendJson(res, 200, { session });
-      return;
-    }
-
-    sendJson(res, 404, { error: "Not found" });
-  } catch (error) {
-    sendJson(res, 500, { error: error instanceof Error ? error.message : "Internal server error" });
-  }
-});
-
-let shuttingDown = false;
-async function shutdown(signal: string): Promise<void> {
-  if (shuttingDown) return; shuttingDown = true;
-  console.log(`TokenLens server shutting down (${signal})...`);
-  try { await watcher.stop(); } catch { /* ignore */ }
-  for (const res of [...sseClients]) { try { res.end(); } catch { /* ignore */ } sseClients.clear(); }
-  try { indexDb?.close(); } catch { /* ignore */ }
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 3000).unref?.();
-}
-process.on("SIGINT", () => { void shutdown("SIGINT"); });
-process.on("SIGTERM", () => { void shutdown("SIGTERM"); });
-
-server.listen(LISTEN_PORT, HOST, () => {
-  console.log(`TokenLens server listening on http://${HOST}:${LISTEN_PORT}`);
-  void (async () => {
-    try {
-      const result = await runScan(false);
-      console.log(`Indexed ${result.totalUsageRecords} usage record(s) across ${result.totalSessions} session(s) (index: ${indexDbPath})`);
-      for (const d of cachedDetections.filter((x) => x.status === "active")) {
-        console.log(`${getAgentName(d.agentId)}: active (${d.detectedPaths[0] ?? "local storage"})`);
-      }
-      watcher.start();
-    } catch (error) {
-      console.error(`Failed initial scan: ${error instanceof Error ? error.message : String(error)}`);
-      watcher.start();
-    }
+export async function startServer(options: StartServerOptions = {}): Promise<StartedServer> {
+  const host = options.host === "::1" ? "::1" : "127.0.0.1";
+  const requestedPort = options.port ?? (() => {
+    const raw = Number.parseInt(process.env.TOKENLENS_PORT ?? process.env.PORT ?? "8787", 10);
+    return Number.isFinite(raw) && raw >= 0 ? raw : 8787;
   })();
-});
+  if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65_535) {
+    throw new Error(`Invalid port ${String(options.port)}: expected an integer between 0 and 65535`);
+  }
+  const demoMode = options.demoMode ?? false;
+  const mode: DaemonMode = demoMode ? "demo" : "local";
+  const version = options.version?.trim() || TOKENLENS_VERSION;
+  const allowShutdown = options.allowShutdown ?? false;
+  const stateDir = options.stateDir?.trim() ? path.resolve(options.stateDir.trim()) : undefined;
+  const suppliedToken = options.shutdownToken?.trim() || undefined;
+  const shutdownToken = suppliedToken ?? (allowShutdown && stateDir ? randomBytes(32).toString("hex") : undefined);
+  const tokenlessShutdownAllowed = allowShutdown && !suppliedToken && !stateDir;
+
+  const dataDir = options.dataDir?.trim() || options.homeDir?.trim() || undefined;
+  const resolvedDataDir = dataDir ? path.resolve(dataDir) : undefined;
+  const ctx: DiscoveryContext = createDiscoveryContext({
+    ...(resolvedDataDir ? { homedir: resolvedDataDir, extraDirs: [resolvedDataDir] } : {}),
+    ...(resolvedDataDir && !process.env.TOKENLENS_DIR
+      ? { env: { ...process.env, TOKENLENS_DIR: resolvedDataDir } }
+      : {}),
+  });
+  const indexDbPath =
+    options.indexDbPath?.trim() ||
+    process.env.TOKENLENS_INDEX_DB?.trim() ||
+    tokenLensIndexDbPath(ctx);
+
+  let indexDb: IndexDb | null = null;
+  if (!demoMode) {
+    try { indexDb = new IndexDb(indexDbPath); } catch (e) {
+      console.error(`TokenLens index DB unavailable (${indexDbPath}): ${e instanceof Error ? e.message : String(e)}`);
+      indexDb = null;
+    }
+  }
+
+  const staticDir = options.staticDir?.trim() ? path.resolve(options.staticDir.trim()) : undefined;
+  const staticAssetResolver = options.staticAssetResolver;
+  const pollMs = demoMode
+    ? 0
+    : options.pollMs ?? (Number(process.env.TOKENLENS_POLL_MS ?? "10000") || 0);
+
+  let cachedDetections: DetectionResult[] = [];
+  let cachedSources: SourceStatus[] = [];
+  let lastScanAt = "";
+  let scanning: Promise<unknown> | null = null;
+  let shuttingDown = false;
+  let actualPort = requestedPort;
+  const sseClients = new Set<ServerResponse>();
+
+  let resolveClosed: () => void = () => undefined;
+  const closedPromise = new Promise<void>((resolve) => { resolveClosed = resolve; });
+  let closePromise: Promise<void> | null = null;
+  let handle: StartedServer | undefined;
+
+  function broadcast(event: Record<string, unknown>): void {
+    const payload = `data: ${JSON.stringify(event)}\n\n`;
+    for (const res of [...sseClients]) {
+      try { res.write(payload); } catch { sseClients.delete(res); }
+    }
+  }
+
+  async function runScan(full = false): Promise<{ changed: boolean; totalUsageRecords: number; totalSessions: number }> {
+    if (demoMode) {
+      return { changed: false, totalUsageRecords: 0, totalSessions: 0 };
+    }
+    if (shuttingDown) {
+      let counts = { usage: 0, sessions: 0 };
+      try { counts = indexDb ? indexDb.counts() : counts; } catch { /* closed */ }
+      return { changed: false, totalUsageRecords: counts.usage, totalSessions: counts.sessions };
+    }
+    if (scanning) return scanning as Promise<{ changed: boolean; totalUsageRecords: number; totalSessions: number }>;
+    const p = (async () => {
+      let before = { usage: 0, sessions: 0 };
+      try { before = indexDb ? indexDb.counts() : before; } catch { /* ignore */ }
+      const previousCursors: Record<string, ScanCursor> = full || !indexDb ? {} : indexDb.getAllCursors();
+      if (full && indexDb) { try { indexDb.clearCursors(); } catch { /* ignore */ } }
+      const result = await scanAllAdapters(ctx, previousCursors);
+      cachedDetections = result.detections;
+      cachedSources = result.sources;
+      lastScanAt = new Date().toISOString();
+      if (indexDb && !shuttingDown) {
+        try {
+          indexDb.upsertUsage(result.usageRecords);
+          indexDb.upsertSessions(result.sessions);
+          indexDb.setCursors(result.cursors);
+          for (const d of result.detections) {
+            const sessCount = result.sessions.filter((s) => s.agent === d.agentId).length;
+            const usageCount = result.usageRecords.filter((u) => u.agentId === d.agentId).length;
+            indexDb.upsertAgentStatus(d, sessCount, usageCount);
+          }
+        } catch (e) {
+          console.error(`Index upsert failed: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+      let after = { usage: result.usageRecords.length, sessions: result.sessions.length };
+      try { after = indexDb ? indexDb.counts() : after; } catch { /* db closed during shutdown */ }
+      const changed = after.usage !== before.usage || after.sessions !== before.sessions || full;
+      return { changed, totalUsageRecords: after.usage, totalSessions: after.sessions };
+    })();
+    scanning = p;
+    try { return await p; } finally { scanning = null; }
+  }
+
+  const watcher = new BackgroundWatcher({
+    scan: (full) => runScan(full),
+    pollMs,
+    onUpdate: (info) => {
+      broadcast({ type: "scan-complete", revision: watcher.revision, lastScanAt: info.at, totalSessions: info.totalSessions, totalUsageRecords: info.totalUsageRecords });
+    },
+  });
+
+  function sendJson(res: ServerResponse, status: number, body: unknown): void {
+    const payload = JSON.stringify(body);
+    res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+    res.end(payload);
+  }
+
+  function getSessionsFromDb(url: URL): AgentSession[] {
+    if (indexDb) {
+      const f = filterParams(url);
+      return indexDb.listSessions({ agent: f.agent, model: f.model, provider: f.provider, accounting: f.accounting, from: f.from, to: f.to, q: f.q });
+    }
+    return [];
+  }
+
+  function isAuthorizedShutdown(req: { headers: Record<string, string | string[] | undefined> }, url: URL): boolean {
+    if (!allowShutdown) return false;
+    const presented = req.headers["x-tokenlens-shutdown"];
+    const presentedToken = Array.isArray(presented) ? presented[0] : presented;
+    if (shutdownToken && presentedToken && timingSafeStringEqual(presentedToken, shutdownToken)) return true;
+    if (req.headers["x-tokenlens-request"] === "1") return true;
+    const origin = req.headers["origin"];
+    if (typeof origin === "string" && origin === url.origin) return true;
+    return tokenlessShutdownAllowed;
+  }
+
+  function cacheControlFor(urlPath: string, contentType: string): string {
+    if (contentType.startsWith("text/html")) return "no-cache";
+    if (urlPath.startsWith("/assets/") || /-[A-Za-z0-9_-]{8,}\.[^/]+$/.test(urlPath)) {
+      return "public, max-age=31536000, immutable";
+    }
+    return "public, max-age=3600";
+  }
+
+  function sendStatic(
+    res: ServerResponse,
+    method: string,
+    urlPath: string,
+    content: Buffer,
+    contentType: string,
+  ): void {
+    res.writeHead(200, {
+      "content-type": contentType,
+      "content-length": String(content.length),
+      "cache-control": cacheControlFor(urlPath, contentType),
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+    });
+    if (method === "HEAD") { res.end(); return; }
+    res.end(content);
+  }
+
+  async function serveStatic(req: { method?: string | undefined }, res: ServerResponse, url: URL): Promise<boolean> {
+    if (!staticDir && !staticAssetResolver) return false;
+    const method = req.method ?? "GET";
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(url.pathname);
+    } catch {
+      return false;
+    }
+    if (decoded.includes("\0")) return false;
+
+    const fromResolver = (p: string): { content: Buffer; contentType: string } | null => {
+      if (!staticAssetResolver) return null;
+      try {
+        const hit = staticAssetResolver(p);
+        if (!hit) return null;
+        const content = Buffer.isBuffer(hit.content)
+          ? hit.content
+          : Buffer.from(hit.content as unknown as string);
+        return { content, contentType: hit.contentType || STATIC_CONTENT_TYPES[path.posix.extname(p)] || "application/octet-stream" };
+      } catch {
+        return null;
+      }
+    };
+
+    const resolvedHit = fromResolver(decoded);
+    if (resolvedHit) {
+      sendStatic(res, method, decoded, resolvedHit.content, resolvedHit.contentType);
+      return true;
+    }
+
+    if (staticDir) {
+      const root = path.resolve(staticDir);
+      const rel = decoded === "/" ? "index.html" : decoded.replace(/^\/+/, "");
+      const target = path.resolve(root, rel);
+      const inside = target === root || target.startsWith(root + path.sep);
+      if (inside) {
+        try {
+          const st = await stat(target);
+          if (st.isFile()) {
+            const content = await readFile(target);
+            const ext = path.extname(target).toLowerCase();
+            sendStatic(res, method, decoded, content, STATIC_CONTENT_TYPES[ext] ?? "application/octet-stream");
+            return true;
+          }
+          if (st.isDirectory()) {
+            try {
+              const content = await readFile(path.join(target, "index.html"));
+              sendStatic(res, method, decoded, content, STATIC_CONTENT_TYPES[".html"] as string);
+              return true;
+            } catch { /* SPA fallback below */ }
+          }
+        } catch { /* fall through to SPA fallback / 404 */ }
+      }
+    }
+
+    const lastSegment = decoded.split("/").pop() ?? "";
+    if (!lastSegment.includes(".")) {
+      const shell = fromResolver("/index.html");
+      if (shell) {
+        sendStatic(res, method, decoded, shell.content, "text/html; charset=utf-8");
+        return true;
+      }
+      if (staticDir) {
+        try {
+          const content = await readFile(path.join(staticDir, "index.html"));
+          sendStatic(res, method, decoded, content, STATIC_CONTENT_TYPES[".html"] as string);
+          return true;
+        } catch { /* 404 below */ }
+      }
+    }
+    return false;
+  }
+
+  const server: Server = createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url ?? "/", `http://127.0.0.1:${actualPort}`);
+      const urlPath = url.pathname;
+      const method = req.method ?? "GET";
+
+      if (urlPath === "/api/events") {
+        if (method !== "GET") { sendJson(res, 405, { error: "Method not allowed" }); return; }
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+        res.write(`data: ${JSON.stringify({ type: "connected", revision: watcher.revision, lastScanAt })}\n\n`);
+        sseClients.add(res);
+        const keepAlive = setInterval(() => { try { res.write(": ping\n\n"); } catch { /* ignore */ } }, 25_000);
+        if (typeof keepAlive === "object" && keepAlive && "unref" in keepAlive) (keepAlive as { unref: () => void }).unref();
+        req.on("close", () => { clearInterval(keepAlive); sseClients.delete(res); });
+        return;
+      }
+
+      if (urlPath === "/api/shutdown") {
+        if (!allowShutdown) { sendJson(res, 404, { error: "Not found" }); return; }
+        if (method !== "POST") { sendJson(res, 405, { error: "Method not allowed for /api/shutdown (use POST)" }); return; }
+        if (!isAuthorizedShutdown(req, url)) {
+          sendJson(res, 403, { ok: false, error: "Forbidden: invalid shutdown token" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, stopping: true, pid: process.pid, port: actualPort });
+        res.once("finish", () => { void shutdownInternal("POST /api/shutdown"); });
+        setTimeout(() => { void shutdownInternal("POST /api/shutdown"); }, 25).unref?.();
+        return;
+      }
+
+      if (urlPath === "/api/refresh") {
+        if (method !== "POST") { sendJson(res, 405, { error: "Method not allowed for /api/refresh (use POST)" }); return; }
+        if (demoMode) {
+          sendJson(res, 200, {
+            ok: true, demo: true, mode, count: 0, sessionCount: 0,
+            totalUsageRecords: 0, sources: [], detections: [],
+            opencodeDbPath: null, refreshedAt: null, lastScanAt: lastScanAt || null,
+          });
+          return;
+        }
+        const result = await runScan(url.searchParams.get("full") === "true");
+        sendJson(res, 200, {
+          ok: true, count: result.totalSessions, sessionCount: result.totalSessions,
+          totalUsageRecords: result.totalUsageRecords, sources: cachedSources, detections: cachedDetections,
+          opencodeDbPath: cachedSources.find((s) => s.agent === "opencode")?.path ?? null,
+          refreshedAt: lastScanAt, lastScanAt,
+        });
+        return;
+      }
+
+      if (method !== "GET" && method !== "HEAD") { sendJson(res, 405, { error: "Method not allowed (read-only server)" }); return; }
+
+      let countsNow = { usage: 0, sessions: 0 };
+      try { countsNow = indexDb ? indexDb.counts() : countsNow; } catch { /* closed */ }
+
+      if (urlPath === "/health" || urlPath === "/api/health") {
+        const opencode = cachedSources.find((s) => s.agent === "opencode");
+        sendJson(res, 200, {
+          ok: true, mode, demoMode, service: "tokenlens-server", version,
+          host, port: actualPort, pid: process.pid,
+          allowShutdown, canShutdown: allowShutdown,
+          indexDbPath, lastScanAt: lastScanAt || null,
+          totalUsageRecords: countsNow.usage, totalSessions: countsNow.sessions,
+          sessionCount: countsNow.sessions,
+          opencodeDbPath: demoMode ? null : (opencode?.path ?? discoverOpenCodeDb({ homeDir: ctx.homedir, env: ctx.env as NodeJS.ProcessEnv, usersRootDir: ctx.wslUsersRoot }).dbPath),
+          opencodeDbSource: demoMode ? null : discoverOpenCodeDb({ homeDir: ctx.homedir, env: ctx.env as NodeJS.ProcessEnv, usersRootDir: ctx.wslUsersRoot }).source,
+          sources: cachedSources, agents: cachedDetections, detections: cachedDetections, sourcesList: cachedDetections,
+          cachedAt: lastScanAt || null,
+        });
+        return;
+      }
+
+      if (urlPath === "/api/agents") {
+        const totals = indexDb ? indexDb.agentTotals() : new Map<string, { tokens: number; costUsd: number }>();
+        const agents = SUPPORTED_AGENTS.map((spec) => {
+          const det = cachedDetections.find((d) => d.agentId === spec.id);
+          const sessionsForAgent = indexDb ? indexDb.listSessions({ agent: spec.id }).length : 0;
+          const usageCount = indexDb ? indexDb.countUsage({ agent: spec.id }) : 0;
+          const t = totals.get(spec.id) ?? { tokens: 0, costUsd: 0 };
+          return {
+            id: spec.id, name: spec.name, category: spec.category, adapter: spec.adapter,
+            status: det?.status ?? "not-installed", installed: det?.installed ?? false,
+            capability: det?.capability ?? "detection-only",
+            detectedPaths: det?.detectedPaths ?? [], ...(det?.reason ? { reason: det.reason } : {}), ...(det?.versionHint ? { versionHint: det.versionHint } : {}),
+            sessionCount: sessionsForAgent, usageCount, totalTokens: t.tokens, costUsd: t.costUsd, tokens: t.tokens,
+          };
+        });
+        sendJson(res, 200, { agents, detections: cachedDetections, sources: cachedDetections, count: agents.length, activeCount: agents.filter((a) => a.status === "active").length });
+        return;
+      }
+
+      if (urlPath === "/api/usage") {
+        const f = filterParams(url);
+        const limitRaw = Number.parseInt(url.searchParams.get("limit") ?? "5000", 10);
+        const offsetRaw = Number.parseInt(url.searchParams.get("offset") ?? "0", 10);
+        const usage = indexDb ? indexDb.queryUsage({ agent: f.agent, model: f.model, provider: f.provider, accounting: f.accounting, from: f.from, to: f.to, limit: Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 50000) : 5000, offset: Number.isFinite(offsetRaw) && offsetRaw > 0 ? offsetRaw : 0 }) : [];
+        const total = indexDb ? indexDb.countUsage({ agent: f.agent, model: f.model, provider: f.provider, accounting: f.accounting, from: f.from, to: f.to }) : usage.length;
+        sendJson(res, 200, { usage, records: usage, count: usage.length, total });
+        return;
+      }
+
+      if (urlPath === "/api/overview") {
+        const f = filterParams(url);
+        let overview: OverviewStats;
+        if (indexDb && indexDb.counts().usage > 0) {
+          overview = indexDb.overview({ agent: f.agent, model: f.model, provider: f.provider, accounting: f.accounting, from: f.from, to: f.to, granularity: f.granularity });
+          if (f.agent || f.model || f.provider || f.accounting || f.from || f.to) {
+            overview.totalSessions = indexDb.listSessions({ agent: f.agent, model: f.model, provider: f.provider, accounting: f.accounting, from: f.from, to: f.to }).length;
+          }
+        } else {
+          overview = computeOverviewFallback(getSessionsFromDb(url));
+        }
+        sendJson(res, 200, overview);
+        return;
+      }
+
+      if (urlPath === "/api/sessions") {
+        const sessions = getSessionsFromDb(url);
+        sendJson(res, 200, {
+          sessions, count: sessions.length, sessionCount: sessions.length,
+          sources: cachedSources,
+          opencodeDbPath: cachedSources.find((s) => s.agent === "opencode")?.path ?? null,
+        });
+        return;
+      }
+
+      const sessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(urlPath);
+      if (sessionMatch) {
+        const id = decodeURIComponent(sessionMatch[1] ?? "");
+        let session: AgentSession | null = null;
+        if (indexDb) {
+          session = indexDb.getSession(id);
+          if (!session && id.includes(":")) {
+            const [a, ...rest] = id.split(":");
+            const norm = normalizeLegacyAgentId(a ?? "");
+            if (norm) session = indexDb.getSession(`${norm}:${rest.join(":")}`);
+          }
+        }
+        if (!session) {
+          const all = indexDb ? indexDb.listSessions({}) : [];
+          session = all.find((s) => s.id === id) ?? null;
+        }
+        if (!session) { sendJson(res, 404, { error: "Session not found" }); return; }
+        sendJson(res, 200, { session });
+        return;
+      }
+
+      if (!urlPath.startsWith("/api/") && urlPath !== "/api") {
+        if (await serveStatic(req, res, url)) return;
+      }
+
+      sendJson(res, 404, { error: "Not found" });
+    } catch (error) {
+      try { sendJson(res, 500, { error: error instanceof Error ? error.message : "Internal server error" }); } catch { /* response gone */ }
+    }
+  });
+
+  const onSigint = () => { void shutdownInternal("SIGINT"); };
+  const onSigterm = () => { void shutdownInternal("SIGTERM"); };
+  const signalsInstalled = options.installSignalHandlers ?? false;
+  if (signalsInstalled) {
+    process.on("SIGINT", onSigint);
+    process.on("SIGTERM", onSigterm);
+  }
+  function removeSignalHandlers(): void {
+    if (!signalsInstalled) return;
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
+  }
+
+  async function shutdownInternal(reason: string): Promise<void> {
+    if (closePromise) return closePromise;
+    shuttingDown = true;
+    closePromise = (async () => {
+      console.log(`TokenLens server shutting down (${reason})...`);
+      try { await watcher.stop(); } catch { /* ignore */ }
+      for (const res of [...sseClients]) { try { res.end(); } catch { /* ignore */ } }
+      sseClients.clear();
+      if (allowShutdown && stateDir) {
+        try { removeDaemonState(stateDir, process.pid); } catch { /* ignore */ }
+      }
+      try { await options.onShutdown?.(); } catch (e) {
+        console.error(`TokenLens shutdown hook failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      try { indexDb?.close(); } catch { /* ignore */ }
+      removeSignalHandlers();
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => { if (!settled) { settled = true; resolve(); } };
+        try {
+          server.close(() => finish());
+        } catch {
+          finish();
+          return;
+        }
+        try { server.closeIdleConnections?.(); } catch { /* ignore */ }
+        const force = setTimeout(() => {
+          try { server.closeAllConnections?.(); } catch { /* ignore */ }
+          finish();
+        }, 3_000);
+        force.unref?.();
+        void closedPromise.then(() => clearTimeout(force)).catch(() => undefined);
+      });
+      resolveClosed();
+    })();
+    return closePromise;
+  }
+
+  const closeWithCallback = (reason: string, callback?: () => void): Promise<void> => {
+    const p = shutdownInternal(reason);
+    if (callback) { void p.then(() => callback(), () => callback()); }
+    return p;
+  };
+
+  handle = {
+    server,
+    httpServer: server,
+    host,
+    port: requestedPort,
+    url: `http://${host}:${requestedPort}`,
+    address: () => server.address(),
+    indexDbPath,
+    indexDb,
+    version,
+    demoMode,
+    allowShutdown,
+    shutdownToken,
+    closed: closedPromise,
+    close: (callback?: () => void) => closeWithCallback("close", callback),
+    shutdown: (callback?: () => void) => closeWithCallback("shutdown", callback),
+    stop: (callback?: () => void) => closeWithCallback("stop", callback),
+  };
+
+  return await new Promise<StartedServer>((resolve, reject) => {
+    let settled = false;
+    const onError = (err: Error) => {
+      if (settled) {
+        console.error(`TokenLens server error: ${err.message}`);
+        return;
+      }
+      settled = true;
+      removeSignalHandlers();
+      try { indexDb?.close(); } catch { /* ignore */ }
+      const code = (err as NodeJS.ErrnoException)?.code;
+      reject(
+        code === "EADDRINUSE"
+          ? new Error(`Port ${requestedPort} on ${host} is already in use. Stop the other TokenLens process (tokenlens stop) or choose another --port.`, { cause: err })
+          : err,
+      );
+    };
+    server.once("error", onError);
+    server.listen(requestedPort, host, () => {
+      const address = server.address() as AddressInfo | null;
+      actualPort = address?.port ?? requestedPort;
+      if (handle) {
+        handle.port = actualPort;
+        handle.url = `http://${host}:${actualPort}`;
+      }
+      console.log(`TokenLens server listening on http://${host}:${actualPort}`);
+      if (allowShutdown && stateDir && shutdownToken) {
+        try {
+          writeDaemonState(
+            {
+              pid: process.pid,
+              port: actualPort,
+              host: "127.0.0.1",
+              startedAt: new Date().toISOString(),
+              version,
+              mode,
+              shutdownToken,
+            },
+            stateDir,
+          );
+        } catch (e) {
+          console.error(`TokenLens could not write daemon state (${stateDir}): ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+      void (async () => {
+        try {
+          if (demoMode) {
+            console.log(`TokenLens demo mode: serving the bundled demo dataset without scanning local agent logs (index: ${indexDbPath})`);
+          } else {
+            const result = await runScan(false);
+            if (!shuttingDown) {
+              console.log(`Indexed ${result.totalUsageRecords} usage record(s) across ${result.totalSessions} session(s) (index: ${indexDbPath})`);
+              for (const d of cachedDetections.filter((x) => x.status === "active")) {
+                console.log(`${getAgentName(d.agentId)}: active (${d.detectedPaths[0] ?? "local storage"})`);
+              }
+            }
+          }
+        } catch (error) {
+          if (!shuttingDown) {
+            console.error(`Failed initial scan: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        } finally {
+          if (!shuttingDown) watcher.start();
+          if (!settled && handle) {
+            settled = true;
+            resolve(handle);
+          }
+        }
+      })();
+    });
+  });
+}
+
+export const startTokenLensServer = startServer;
+
+async function startDevServer(): Promise<void> {
+  const portRaw = Number.parseInt(process.env.TOKENLENS_PORT ?? process.env.PORT ?? "8787", 10);
+  const handle = await startServer({
+    port: Number.isFinite(portRaw) && portRaw > 0 ? portRaw : 8787,
+    host: "127.0.0.1",
+    pollMs: Number(process.env.TOKENLENS_POLL_MS ?? "10000") || 0,
+    allowShutdown: false,
+    installSignalHandlers: true,
+  });
+  await handle.closed;
+}
+
+const entryPath = process.argv[1];
+if (entryPath && /(?:^|[\\/])index\.(?:ts|js|mjs|cjs)$/.test(entryPath)) {
+  try {
+    const thisFile = path.resolve(fileURLToPath(import.meta.url));
+    if (path.resolve(entryPath) === thisFile) {
+      void startDevServer().catch((error) => {
+        console.error(`TokenLens server failed to start: ${error instanceof Error ? error.message : String(error)}`);
+        process.exitCode = 1;
+      });
+    }
+  } catch { /* non-fatal: library use */ }
+}
+
+export default startServer;
