@@ -1,0 +1,52 @@
+{
+  "sessionId": "gemini-fixture-1",
+  "projectHash": "demo-hash",
+  "projectPath": "C:\\demo\\gemini",
+  "startTime": "2026-01-01T10:00:00.000Z",
+  "lastUpdated": "2026-01-01T10:05:00.000Z",
+  "messages": [
+    {
+      "id": "g-u1",
+      "timestamp": "2026-01-01T10:00:00.000Z",
+      "role": "user",
+      "content": "Build the demo page"
+    },
+    {
+      "id": "g-m1",
+      "timestamp": "2026-01-01T10:01:00.000Z",
+      "role": "model",
+      "model": "gemini-2.5-flash",
+      "content": [
+        { "text": "Checking the project first.", "thought": true },
+        { "text": "I will read the current page." }
+      ],
+      "toolCalls": [
+        {
+          "id": "gt1",
+          "name": "read_file",
+          "args": { "path": "C:\\demo\\gemini\\index.html" },
+          "result": "<html>hi</html>",
+          "status": "success"
+        }
+      ],
+      "tokens": { "input": 10000, "output": 800, "cached": 6000, "thoughts": 200, "tool": 150, "total": 11000 }
+    },
+    {
+      "id": "g-m2",
+      "timestamp": "2026-01-01T10:02:00.000Z",
+      "role": "model",
+      "model": "gemini-2.5-flash",
+      "content": [{ "text": "Page updated." }],
+      "toolCalls": [
+        {
+          "id": "gt2",
+          "name": "replace",
+          "args": { "path": "/demo/gemini/index.html", "old_string": "a", "new_string": "b" },
+          "result": "edit failed",
+          "status": "error"
+        }
+      ],
+      "tokens": { "input": 11000, "output": 300, "cached": 9000, "thought": 100, "tool": 0, "total": 11400 }
+    }
+  ]
+}

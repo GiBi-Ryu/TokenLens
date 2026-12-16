@@ -1,10 +1,7 @@
 import { createServer } from "node:http";
-import type { AgentSession, OverviewStats } from "@tokenlens/shared";
-import {
-  discoverOpenCodeDb,
-  listOpenCodeSessions,
-  type OpenCodeDbDiscovery,
-} from "./adapters/opencode.ts";
+import type { AgentName, AgentSession, OverviewStats } from "@tokenlens/shared";
+import { loadAllSessions, type SourceStatus } from "./adapters/index.ts";
+import { discoverOpenCodeDb } from "./adapters/opencode.ts";
 
 /**
  * TokenLens local server.
@@ -13,7 +10,9 @@ import {
  * makes http://127.0.0.1:<port> reachable from the Windows browser while
  * keeping the read-only session data off the LAN.
  *
- * Parsed sessions are cached in memory (rescanned only on startup or
+ * All four agent adapters (OpenCode, Claude Code, Codex CLI, Gemini CLI)
+ * are loaded through the unified registry in `adapters/index.ts`. Parsed
+ * sessions are cached in memory (rescanned only on startup or
  * `POST /api/refresh`) so UI filtering is instant. This server is 100%
  * decoupled from `shared/mock-data.json` — mock data lives only in the web
  * demo fallback, never in production parsers.
@@ -25,55 +24,48 @@ const PORT = Number.parseInt(
 );
 const LISTEN_PORT = Number.isFinite(PORT) && PORT > 0 ? PORT : 8787;
 
-interface SourceStatus {
-  agent: "opencode";
-  found: boolean;
-  path: string | null;
-  sessionCount: number;
-}
+const KNOWN_AGENTS: ReadonlySet<string> = new Set([
+  "opencode",
+  "claude",
+  "codex",
+  "gemini",
+]);
 
 let cachedSessions: AgentSession[] | null = null;
-let cachedDiscovery: OpenCodeDbDiscovery | null = null;
+let cachedSources: SourceStatus[] | null = null;
 let cacheLoadedAt: string | null = null;
 
-function buildSources(sessions: AgentSession[], discovery: OpenCodeDbDiscovery): SourceStatus[] {
-  return [
-    {
-      agent: "opencode",
-      found: discovery.dbPath !== null,
-      path: discovery.dbPath,
-      sessionCount: sessions.length,
-    },
-  ];
+interface LoadedSessions {
+  sessions: AgentSession[];
+  sources: SourceStatus[];
 }
 
-/** (Re)scan the local OpenCode DB read-only and refresh the in-memory cache. */
-function loadSessions(): { sessions: AgentSession[]; discovery: OpenCodeDbDiscovery; sources: SourceStatus[] } {
-  const discovery = discoverOpenCodeDb();
-  const sessions = discovery.dbPath ? listOpenCodeSessions() : [];
+/** (Re)scan every local agent log read-only and refresh the in-memory cache. */
+function loadSessions(): LoadedSessions {
+  const { sessions, sources } = loadAllSessions();
   cachedSessions = sessions;
-  cachedDiscovery = discovery;
+  cachedSources = sources;
   cacheLoadedAt = new Date().toISOString();
-  return { sessions, discovery, sources: buildSources(sessions, discovery) };
+  return { sessions, sources };
 }
 
-function getCachedSessions(): { sessions: AgentSession[]; discovery: OpenCodeDbDiscovery; sources: SourceStatus[] } {
-  if (cachedSessions !== null && cachedDiscovery !== null) {
-    return {
-      sessions: cachedSessions,
-      discovery: cachedDiscovery,
-      sources: buildSources(cachedSessions, cachedDiscovery),
-    };
+function getCachedSessions(): LoadedSessions {
+  if (cachedSessions !== null && cachedSources !== null) {
+    return { sessions: cachedSessions, sources: cachedSources };
   }
   return loadSessions();
 }
 
-function filterSessions(sessions: AgentSession[], agent: string | null, query: string | null): AgentSession[] {
+function filterSessions(
+  sessions: AgentSession[],
+  agent: string | null,
+  query: string | null,
+): AgentSession[] {
   let filtered = sessions;
-  // Only the OpenCode adapter exists so far; other agents yield [] until
-  // their adapters land.
-  if (agent !== null && agent !== "opencode" && agent !== "all") {
-    filtered = [];
+  if (agent !== null && agent !== "all") {
+    filtered = KNOWN_AGENTS.has(agent)
+      ? filtered.filter((session) => session.agent === (agent as AgentName))
+      : [];
   }
   const q = (query ?? "").trim().toLowerCase();
   if (q) {
@@ -140,14 +132,15 @@ function computeOverview(sessions: AgentSession[]): OverviewStats {
 }
 
 function handleHealth(res: import("node:http").ServerResponse): void {
-  const { discovery, sources, sessions } = getCachedSessions();
+  const { sources, sessions } = getCachedSessions();
+  const opencode = sources.find((s) => s.agent === "opencode");
   sendJson(res, 200, {
     ok: true,
     service: "tokenlens-server",
     host: HOST,
     port: LISTEN_PORT,
-    opencodeDbPath: discovery.dbPath,
-    opencodeDbSource: discovery.source,
+    opencodeDbPath: opencode?.path ?? null,
+    opencodeDbSource: discoverOpenCodeDb().source,
     sources,
     sessionCount: sessions.length,
     cachedAt: cacheLoadedAt,
@@ -167,14 +160,13 @@ const server = createServer((req, res) => {
         sendJson(res, 405, { error: "Method not allowed for /api/refresh (use POST)" });
         return;
       }
-      const { sessions, discovery, sources } = loadSessions();
+      const { sessions, sources } = loadSessions();
       sendJson(res, 200, {
         ok: true,
         count: sessions.length,
         sessionCount: sessions.length,
         sources,
-        opencodeDbPath: discovery.dbPath,
-        opencodeDbSource: discovery.source,
+        opencodeDbPath: sources.find((s) => s.agent === "opencode")?.path ?? null,
         refreshedAt: cacheLoadedAt,
       });
       return;
@@ -191,7 +183,7 @@ const server = createServer((req, res) => {
     }
 
     if (path === "/api/sessions") {
-      const { sessions, discovery, sources } = getCachedSessions();
+      const { sessions, sources } = getCachedSessions();
       const filtered = filterSessions(
         sessions,
         url.searchParams.get("agent"),
@@ -202,7 +194,7 @@ const server = createServer((req, res) => {
         count: filtered.length,
         sessionCount: filtered.length,
         sources,
-        opencodeDbPath: discovery.dbPath,
+        opencodeDbPath: sources.find((s) => s.agent === "opencode")?.path ?? null,
       });
       return;
     }
@@ -240,18 +232,19 @@ const server = createServer((req, res) => {
 });
 
 server.listen(LISTEN_PORT, HOST, () => {
-  const discovery = discoverOpenCodeDb();
   console.log(`TokenLens server listening on http://${HOST}:${LISTEN_PORT}`);
-  console.log(
-    discovery.dbPath
-      ? `OpenCode database (${discovery.source}): ${discovery.dbPath}`
-      : "OpenCode database not found (checked Linux home"
-          + (discovery.wslFallbackScanned ? " + WSL Windows fallback" : "")
-          + "); web UI remains in demo mode",
-  );
   try {
-    const { sessions } = loadSessions();
-    console.log(`Cached ${sessions.length} session(s) in memory (POST /api/refresh to rescan)`);
+    const { sessions, sources } = loadSessions();
+    for (const source of sources) {
+      console.log(
+        source.found
+          ? `${source.agent}: ${source.path} (${source.sessionCount} session(s))`
+          : `${source.agent}: not found`,
+      );
+    }
+    console.log(
+      `Cached ${sessions.length} session(s) in memory (POST /api/refresh to rescan)`,
+    );
   } catch (error) {
     console.error(
       `Failed to preload sessions: ${error instanceof Error ? error.message : String(error)}`,

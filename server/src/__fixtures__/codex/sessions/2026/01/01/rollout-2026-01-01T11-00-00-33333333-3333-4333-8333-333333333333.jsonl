@@ -1,0 +1,5 @@
+{"timestamp":"2026-01-02T09:00:00.000Z","type":"session_meta","payload":{"session_id":"codex-legacy-1","id":"codex-legacy-1","cwd":"/demo/legacy"}}
+{"timestamp":"2026-01-02T09:00:01.000Z","type":"turn_context","payload":{"cwd":"/demo/legacy","model":"gpt-5"}}
+{"timestamp":"2026-01-02T09:00:02.000Z","type":"response_item","payload":{"type":"message","id":"msg_lu1","role":"user","content":[{"type":"input_text","text":"Legacy hello"}]}}
+{"timestamp":"2026-01-02T09:00:03.000Z","type":"response_item","payload":{"type":"message","id":"msg_la1","role":"assistant","content":[{"type":"output_text","text":"Hi there."}]}}
+{"timestamp":"2026-01-02T09:00:04.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":5000,"cached_input_tokens":1000,"cache_write_input_tokens":0,"output_tokens":400,"reasoning_output_tokens":100,"total_tokens":5400},"total_token_usage":{"input_tokens":5000,"cached_input_tokens":1000,"cache_write_input_tokens":0,"output_tokens":400,"reasoning_output_tokens":100,"total_tokens":5400}}}}

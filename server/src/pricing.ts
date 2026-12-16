@@ -50,6 +50,9 @@ export const MODEL_PRICING: PricingRule[] = [
   { model: "deepseek-v4-pro", input: 0.66, output: 1.98, cacheRead: 0.022, cacheWrite: 0.66 },
   { model: "deepseek-r1", input: 0.55, output: 2.19, cacheRead: 0.14, cacheWrite: 0.55 },
   { model: "deepseek-v3", input: 0.27, output: 1.1, cacheRead: 0.07, cacheWrite: 0.27 },
+  // HY (hy4-flash) and SubQ Savant
+  { model: "hy4-flash", input: 0.07, output: 0.281, cacheRead: 0.007, cacheWrite: 0.07 },
+  { model: "subq-savant-1.4", input: 0.1, output: 0.4, cacheRead: 0.01, cacheWrite: 0.1 },
   // Muse Ember
   { model: "muse-ember-1.1", input: 0.07, output: 0.35, cacheRead: 0.002, cacheWrite: 0.07 },
   // Claude (Sonnet 4 / Opus 4 / Haiku 4.5-era list rates)
@@ -66,6 +69,12 @@ export const MODEL_PRICING: PricingRule[] = [
 ];
 export const MODEL_PRICING_TABLE = MODEL_PRICING;
 
+function pricingRule(model: string): PricingRule {
+  const rule = MODEL_PRICING.find((entry) => entry.model === model);
+  if (!rule) throw new Error(`Missing pricing rule for ${model}`);
+  return rule;
+}
+
 function normalizeModelId(model: string | null | undefined): string {
   if (!model) return "";
   const lastSegment = model.trim().toLowerCase().split("/").pop() ?? "";
@@ -76,33 +85,53 @@ function hasToken(normalized: string, token: string): boolean {
   return normalized.split("-").includes(token);
 }
 
+/**
+ * Explicit free tiers (`…-free`, `…:free`) are always $0, even when their
+ * base model has a paid row — free-tier tokens must not inflate the
+ * estimated API value.
+ */
+function isFreeModel(normalized: string): boolean {
+  return normalized.endsWith("-free") || normalized.endsWith(":free");
+}
+
+export const FREE_MODEL_PRICING: ModelPricing = {
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+};
+
 /** Ordered match predicates over the normalized id; first hit wins. */
-const MATCHERS: Array<{ ruleIndex: number; test: (n: string) => boolean }> = [
+const MATCHERS: Array<{ rule: PricingRule; test: (n: string) => boolean }> = [
   // DeepSeek V4.1 Flash (also bare "deepseek-v4-flash")
-  { ruleIndex: 0, test: (n) => n.includes("deepseek") && n.includes("flash") && (n.includes("v4.1") || n.includes("v4")) },
+  { rule: pricingRule("deepseek-v4.1-flash"), test: (n) => n.includes("deepseek") && n.includes("flash") && (n.includes("v4.1") || n.includes("v4")) },
   // DeepSeek V4 Pro
-  { ruleIndex: 1, test: (n) => n.includes("deepseek") && n.includes("v4") && n.includes("pro") },
+  { rule: pricingRule("deepseek-v4-pro"), test: (n) => n.includes("deepseek") && n.includes("v4") && n.includes("pro") },
   // DeepSeek R1 (before V3 so "deepseek-r1" variants win over generic DeepSeek)
-  { ruleIndex: 2, test: (n) => n.includes("deepseek") && (hasToken(n, "r1") || n.includes("-r1")) },
+  { rule: pricingRule("deepseek-r1"), test: (n) => n.includes("deepseek") && (hasToken(n, "r1") || n.includes("-r1")) },
   // DeepSeek V3
-  { ruleIndex: 3, test: (n) => n.includes("deepseek") && n.includes("v3") },
+  { rule: pricingRule("deepseek-v3"), test: (n) => n.includes("deepseek") && n.includes("v3") },
   // Any other DeepSeek model prices at the V3 row.
-  { ruleIndex: 3, test: (n) => n.includes("deepseek") },
+  { rule: pricingRule("deepseek-v3"), test: (n) => n.includes("deepseek") },
+  // HY4 Flash (before the generic fallback; disjoint from the rules above)
+  { rule: pricingRule("hy4-flash"), test: (n) => n.includes("hy4-flash") || hasToken(n, "hy4") },
+  // SubQ Savant 1.4 (paid base model; explicit `-free` variants are handled above)
+  { rule: pricingRule("subq-savant-1.4"), test: (n) => n.includes("subq-savant") || n.includes("savant") },
   // Muse Ember 1.1
-  { ruleIndex: 4, test: (n) => n.includes("muse") && n.includes("ember") },
+  { rule: pricingRule("muse-ember-1.1"), test: (n) => n.includes("muse") && n.includes("ember") },
   // Claude families
-  { ruleIndex: 5, test: (n) => n.includes("claude") && n.includes("opus") },
-  { ruleIndex: 6, test: (n) => n.includes("claude") && n.includes("sonnet") },
-  { ruleIndex: 7, test: (n) => n.includes("claude") && n.includes("haiku") },
+  { rule: pricingRule("claude-opus-4"), test: (n) => n.includes("claude") && n.includes("opus") },
+  { rule: pricingRule("claude-sonnet-4"), test: (n) => n.includes("claude") && n.includes("sonnet") },
+  { rule: pricingRule("claude-haiku"), test: (n) => n.includes("claude") && n.includes("haiku") },
   // GPT-5 Codex must win over GPT-5
-  { ruleIndex: 8, test: (n) => n.includes("gpt-5") && n.includes("codex") },
-  { ruleIndex: 9, test: (n) => n.includes("gpt-5") },
+  { rule: pricingRule("gpt-5-codex"), test: (n) => n.includes("gpt-5") && n.includes("codex") },
+  { rule: pricingRule("gpt-5"), test: (n) => n.includes("gpt-5") },
   // o3 as a whole token (avoid matching unrelated ids containing "o3")
-  { ruleIndex: 10, test: (n) => hasToken(n, "o3") },
+  { rule: pricingRule("o3"), test: (n) => hasToken(n, "o3") },
   // Gemini 2.5
-  { ruleIndex: 11, test: (n) => n.includes("gemini") && n.includes("2.5") && n.includes("pro") },
-  { ruleIndex: 12, test: (n) => n.includes("gemini") && n.includes("flash") },
-  { ruleIndex: 11, test: (n) => n.includes("gemini") && n.includes("pro") },
+  { rule: pricingRule("gemini-2.5-pro"), test: (n) => n.includes("gemini") && n.includes("2.5") && n.includes("pro") },
+  { rule: pricingRule("gemini-2.5-flash"), test: (n) => n.includes("gemini") && n.includes("flash") },
+  { rule: pricingRule("gemini-2.5-pro"), test: (n) => n.includes("gemini") && n.includes("pro") },
 ];
 
 export interface ResolvedPricing extends ModelPricing {
@@ -114,10 +143,12 @@ export interface ResolvedPricing extends ModelPricing {
 export function findModelPricing(model: string | null | undefined): ResolvedPricing {
   const normalized = normalizeModelId(model);
   if (normalized) {
+    if (isFreeModel(normalized)) {
+      return { model: "free", ...FREE_MODEL_PRICING, isFallback: false };
+    }
     for (const matcher of MATCHERS) {
       if (matcher.test(normalized)) {
-        const rule = MODEL_PRICING[matcher.ruleIndex];
-        if (rule) return { ...rule, isFallback: false };
+        return { ...matcher.rule, isFallback: false };
       }
     }
   }
