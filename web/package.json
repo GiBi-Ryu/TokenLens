@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@tokenlens/shared": "*",
+    "lucide-react": "^1.92.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "recharts": "^3.11.3"

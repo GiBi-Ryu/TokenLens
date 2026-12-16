@@ -1,0 +1,84 @@
+@import "tailwindcss";
+
+@theme {
+  --color-canvas: #09090b;
+  --color-sidebar: #0b0b0d;
+  --color-well: #0c0c0e;
+  --color-card: #111113;
+  --color-hover: #18181b;
+  --color-line: #222226;
+  --color-line-strong: #2e2e34;
+  --color-primary-text: #fafafa;
+  --color-secondary-text: #a1a1aa;
+  --color-muted-text: #71717a;
+  --color-ok: #10b981;
+  --color-warn: #f59e0b;
+  --color-err: #f43f5e;
+  --color-agent-opencode: #38bdf8;
+  --color-agent-claude: #f97316;
+  --color-agent-codex: #a78bfa;
+  --color-agent-gemini: #34d399;
+  --color-series-input: #52525b;
+  --color-series-cache: #10b981;
+  --color-series-output: #38bdf8;
+  --color-series-reasoning: #f59e0b;
+  --font-sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+
+html {
+  color-scheme: dark;
+}
+
+body {
+  background-color: var(--color-canvas);
+  color: var(--color-primary-text);
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background-color: rgba(16, 185, 129, 0.35);
+  color: #fafafa;
+}
+
+/* Subtle dark scrollbars for independently scrolling IDE panes */
+.scroll-thin {
+  scrollbar-width: thin;
+  scrollbar-color: #2e2e34 transparent;
+}
+.scroll-thin::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.scroll-thin::-webkit-scrollbar-track {
+  background: transparent;
+}
+.scroll-thin::-webkit-scrollbar-thumb {
+  background: #2e2e34;
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.scroll-thin::-webkit-scrollbar-thumb:hover {
+  background: #3f3f46;
+  background-clip: padding-box;
+}
+
+@keyframes turn-flash {
+  0% {
+    box-shadow: 0 0 0 1px #2e2e34, 0 0 0 4px rgba(245, 158, 11, 0.25);
+  }
+  100% {
+    box-shadow: 0 0 0 1px #2e2e34, 0 0 0 4px rgba(245, 158, 11, 0);
+  }
+}
+.turn-flash {
+  animation: turn-flash 1.8s ease-out forwards;
+}
+
+.recharts-wrapper,
+.recharts-surface {
+  outline: none !important;
+}
