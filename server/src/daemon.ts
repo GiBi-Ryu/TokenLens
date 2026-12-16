@@ -16,6 +16,7 @@ import { get as httpGet, request as httpRequest } from "node:http";
 import { homedir } from "node:os";
 import path from "node:path";
 import { detectWsl } from "./platform/paths.ts";
+import { isSeaRuntime } from "./sea.ts";
 
 /**
  * Cross-platform detached-daemon lifecycle for TokenLens.
@@ -383,6 +384,12 @@ export function resolveDaemonSpawnCommand(
 ): { command: string; prefixArgs: string[] } {
   if (options.command) {
     return { command: options.command, prefixArgs: options.args ?? [] };
+  }
+  if (isSeaRuntime()) {
+    // Standalone executable: process.execPath *is* the CLI. There is no
+    // script path to pass -- argv[1] may be the executable itself or the
+    // first user argument, so it must never be forwarded as a script.
+    return { command: process.execPath, prefixArgs: [] };
   }
   const scriptPath = options.scriptPath ?? options.entryPath ?? options.script ?? process.argv[1];
   if (scriptPath && SCRIPT_RE.test(scriptPath)) {

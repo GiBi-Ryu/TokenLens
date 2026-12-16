@@ -1,0 +1,5 @@
+# Keep shell scripts (shebangs!) LF-only on every checkout, including Windows.
+*.sh text eol=lf
+*.mjs text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf

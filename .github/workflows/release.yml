@@ -1,0 +1,124 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build + smoke test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            exe: tokenlens-win-x64.exe
+          - os: macos-latest
+            exe: tokenlens-macos-arm64
+          - os: ubuntu-latest
+            exe: tokenlens-linux-x64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm run build:exe
+
+      - name: Smoke test the compiled executable
+        shell: bash
+        env:
+          EXE: dist/executables/${{ matrix.exe }}
+          PORT: "4185"
+        run: |
+          set -euo pipefail
+          export TOKENLENS_STATE_DIR="$(mktemp -d)"
+          URL="http://127.0.0.1:${PORT}"
+          chmod +x "$EXE" 2>/dev/null || true
+
+          cleanup() { "./${EXE}" stop >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+
+          echo "== --version / --help =="
+          "./${EXE}" --version
+          "./${EXE}" --help
+
+          echo "== start (first) =="
+          "./${EXE}" start --demo --no-open --port "$PORT"
+
+          echo "== wait for the dashboard =="
+          for _ in $(seq 1 100); do
+            if curl -fsS "${URL}/api/health" -o health.json 2>/dev/null; then break; fi
+            sleep 0.2
+          done
+          curl -fsS "${URL}/" -o index.html
+          curl -fsS "${URL}/api/health" -o health.json
+          node -e 'const h = require("./health.json"); if (h.mode !== "demo" || h.canShutdown !== true) { console.error("unexpected health", h); process.exit(1); } console.log("health ok:", h.mode, "canShutdown=" + h.canShutdown);'
+          grep -qi "<html" index.html
+
+          pid_of() { "./${EXE}" status --json | node -e 'let s = "";process.stdin.on("data", (d) => s += d).on("end", () => console.log(JSON.parse(s).state.pid));'; }
+          PID1="$(pid_of)"
+
+          echo "== start (second): single instance =="
+          "./${EXE}" start --demo --no-open --port "$PORT"
+          PID2="$(pid_of)"
+          if [ "$PID1" != "$PID2" ]; then
+            echo "single-instance check failed: ${PID1} != ${PID2}" >&2
+            exit 1
+          fi
+          echo "single instance confirmed (PID ${PID1})"
+
+          echo "== stop =="
+          "./${EXE}" stop
+          for _ in $(seq 1 50); do
+            if ! curl -fsS "${URL}/api/health" >/dev/null 2>&1; then break; fi
+            sleep 0.2
+          done
+          if curl -fsS "${URL}/api/health" >/dev/null 2>&1; then
+            echo "daemon still answering after stop" >&2
+            exit 1
+          fi
+          echo "stopped cleanly"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.exe }}
+          path: dist/executables/${{ matrix.exe }}
+          if-no-files-found: error
+
+  release:
+    name: publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Add launchers and checksums
+        run: |
+          set -euo pipefail
+          cp launchers/tokenlens.sh launchers/install.sh release-assets/
+          chmod +x release-assets/tokenlens.sh release-assets/install.sh
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

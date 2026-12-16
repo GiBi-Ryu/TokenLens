@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { TOKENLENS_VERSION, startServer } from "./index.ts";
+import { createSeaAssetResolver, isSeaRuntime } from "./sea.ts";
 import {
   DAEMON_DEFAULT_PORT,
   getRunningDaemon,
@@ -130,6 +131,24 @@ function dashboardUrl(port: number): string {
   return `http://127.0.0.1:${port}/`;
 }
 
+/**
+ * CLI arguments for the current process.
+ *
+ * Plain Node: user arguments start at `process.argv[2]`. In a SEA executable
+ * they still do, but some Node builds also expose the executable path at
+ * `argv[1]`, so it is dropped defensively when it matches `process.execPath`
+ * (a real user argument is never mistaken for it).
+ */
+export function resolveCliArgs(argv: string[] = process.argv): string[] {
+  if (!isSeaRuntime()) return argv.slice(2);
+  const tail = argv.slice(1);
+  const first = tail[0];
+  if (first !== undefined && path.resolve(first) === path.resolve(process.execPath)) {
+    return tail.slice(1);
+  }
+  return tail;
+}
+
 async function serveForeground(values: CliValues): Promise<number> {
   const port = parsePortValue(values.port, (() => {
     const raw = Number.parseInt(process.env.TOKENLENS_PORT ?? "", 10);
@@ -141,17 +160,23 @@ async function serveForeground(values: CliValues): Promise<number> {
     values["shutdown-token"]?.trim() ||
     process.env.TOKENLENS_SHUTDOWN_TOKEN?.trim() ||
     randomBytes(32).toString("hex");
-  const staticDir = values["static-dir"]?.trim()
+  const explicitStaticDir = values["static-dir"]?.trim()
     ? path.resolve(values["static-dir"].trim())
     : process.env.TOKENLENS_STATIC_DIR?.trim()
       ? path.resolve(process.env.TOKENLENS_STATIC_DIR.trim())
-      : findDefaultStaticDir();
+      : undefined;
+  const seaRuntime = isSeaRuntime();
+  // Standalone executable with no explicit --static-dir: serve the web app
+  // embedded in the binary instead of reading dist/web from disk.
+  const staticDir = explicitStaticDir ?? (seaRuntime ? undefined : findDefaultStaticDir());
+  const staticAssetResolver = !explicitStaticDir && seaRuntime ? createSeaAssetResolver() : undefined;
   const dataDir = values.dir?.trim() || values["data-dir"]?.trim() || undefined;
   const pollMs = demoMode ? 0 : parsePollMs(values["poll-ms"]);
   const handle = await startServer({
     port,
     host: "127.0.0.1",
-    staticDir,
+    ...(staticDir ? { staticDir } : {}),
+    ...(staticAssetResolver ? { staticAssetResolver } : {}),
     demoMode,
     ...(dataDir ? { dataDir } : {}),
     ...(values["index-db"]?.trim() ? { indexDbPath: path.resolve(values["index-db"].trim()) } : {}),
@@ -193,7 +218,11 @@ async function startCommand(values: CliValues): Promise<number> {
     ...(dataDir ? { dataDir } : {}),
     ...(values["index-db"]?.trim() ? { indexDbPath: path.resolve(values["index-db"].trim()) } : {}),
     ...(pollMs !== undefined ? { pollMs } : {}),
-    staticDir: values["static-dir"]?.trim() ? path.resolve(values["static-dir"].trim()) : findDefaultStaticDir(),
+    staticDir: values["static-dir"]?.trim()
+      ? path.resolve(values["static-dir"].trim())
+      : isSeaRuntime()
+        ? undefined
+        : findDefaultStaticDir(),
     version: VERSION,
   });
   const url = dashboardUrl(spawned.state.port);
@@ -314,14 +343,22 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   }
 }
 
-const entryPath = process.argv[1];
-if (entryPath && /(?:^|[\\/])cli\.(?:ts|js|mjs|cjs)$/.test(entryPath)) {
-  try {
-    const thisFile = path.resolve(fileURLToPath(import.meta.url));
-    if (path.resolve(entryPath) === thisFile) {
-      void main().then((code) => {
-        process.exitCode = code;
-      });
-    }
-  } catch { /* non-fatal: library use */ }
+if (isSeaRuntime()) {
+  // Standalone executable: no script path exists, so always run the CLI.
+  // Zero arguments (e.g. double-clicking tokenlens.exe) defaults to `start`.
+  void main(resolveCliArgs()).then((code) => {
+    process.exitCode = code;
+  });
+} else {
+  const entryPath = process.argv[1];
+  if (entryPath && /(?:^|[\\/])cli\.(?:ts|js|mjs|cjs)$/.test(entryPath)) {
+    try {
+      const thisFile = path.resolve(fileURLToPath(import.meta.url));
+      if (path.resolve(entryPath) === thisFile) {
+        void main().then((code) => {
+          process.exitCode = code;
+        });
+      }
+    } catch { /* non-fatal: library use */ }
+  }
 }
