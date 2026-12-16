@@ -1,40 +1,34 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import type { AgentSession } from "@tokenlens/shared";
 import { CommandPalette } from "./components/CommandPalette";
 import { Navbar, type AppView } from "./components/Navbar";
 import { Overview } from "./components/Overview";
 import { SessionsView } from "./components/SessionsView";
 import {
   getAllSessions,
+  getAnchorIso,
   getOverviewStats,
   getSessionById,
   getSessions,
+  isDemoEnv,
+  loadSessions,
+  pickInitialSessionId,
+  refreshSessions,
   type AgentFilter,
   type DateRangeFilter,
 } from "./lib/data";
 
-function initialSessionId(): string {
-  const sessions = getAllSessions();
-  // Default to the session with a context spike (its 178,640-token peak
-  // matches the design reference), falling back to the largest session.
-  const spikeSession = sessions.find((s) => {
-    let prev: number | null = null;
-    for (const m of s.messages) {
-      if (m.role !== "assistant" || m.contextSize === undefined) continue;
-      if (prev !== null && prev > 0 && m.contextSize - prev >= 50_000 && m.contextSize / prev >= 1.8) {
-        return true;
-      }
-      prev = m.contextSize;
-    }
-    return false;
-  });
-  if (spikeSession) return spikeSession.id;
-  const largest = [...sessions].sort((a, b) => b.totalTokens.total - a.totalTokens.total)[0];
-  return largest?.id ?? sessions[0]?.id ?? "";
-}
-
 export default function App() {
   // Optional deep links: ?view=sessions&session=<id>&palette=1
   const initialParams = useMemo(() => new URLSearchParams(window.location.search), []);
+  // Demo env: mock sessions are available synchronously. Live mode: sessions
+  // arrive asynchronously from GET /api/sessions (see load effect below).
+  const [sessions, setSessions] = useState<AgentSession[]>(() =>
+    isDemoEnv ? getAllSessions() : [],
+  );
+  const [demoMode, setDemoMode] = useState<boolean>(isDemoEnv);
+  const [loading, setLoading] = useState<boolean>(!isDemoEnv);
+  const [refreshing, setRefreshing] = useState(false);
   const [view, setView] = useState<AppView>(() =>
     initialParams.get("view") === "sessions" ? "sessions" : "overview",
   );
@@ -42,25 +36,54 @@ export default function App() {
   const [dateRange, setDateRange] = useState<DateRangeFilter>("30d");
   const [selectedSessionId, setSelectedSessionId] = useState<string>(() => {
     const fromUrl = initialParams.get("session");
-    return fromUrl && getSessionById(fromUrl) ? fromUrl : initialSessionId();
+    if (fromUrl && getSessionById(fromUrl)) return fromUrl;
+    return isDemoEnv ? pickInitialSessionId(getAllSessions()) : (fromUrl ?? "");
   });
   const [highlightMessageId, setHighlightMessageId] = useState<string | null>(null);
   const [highlightToolId, setHighlightToolId] = useState<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(() => initialParams.get("palette") === "1");
   const [inspectorOpen, setInspectorOpen] = useState(true);
 
+  // Load live sessions on startup (skipped in demo env; loadSessions itself
+  // falls back to mock data when the API is unreachable).
+  useEffect(() => {
+    if (isDemoEnv) return;
+    let cancelled = false;
+    loadSessions()
+      .then((result) => {
+        if (cancelled) return;
+        setSessions(result.sessions);
+        setDemoMode(result.isDemoMode);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Keep the selection valid once (live) sessions arrive or are refreshed.
+  useEffect(() => {
+    if (sessions.length === 0) return;
+    if (!sessions.some((s) => s.id === selectedSessionId)) {
+      setSelectedSessionId(pickInitialSessionId(sessions));
+    }
+  }, [sessions, selectedSessionId]);
+
   const filteredSessions = useMemo(
-    () => getSessions({ agent: agentFilter, dateRange }),
-    [agentFilter, dateRange],
+    () => getSessions({ agent: agentFilter, dateRange }, sessions),
+    [agentFilter, dateRange, sessions],
   );
   const stats = useMemo(
-    () => getOverviewStats({ agent: agentFilter, dateRange }),
-    [agentFilter, dateRange],
+    () => getOverviewStats({ agent: agentFilter, dateRange }, sessions),
+    [agentFilter, dateRange, sessions],
   );
+  const anchorIso = useMemo(() => getAnchorIso(sessions), [sessions]);
 
   const openSession = useCallback(
     (sessionId: string, messageId?: string, toolCallId?: string) => {
-      const session = getSessionById(sessionId);
+      const session = getSessionById(sessionId, sessions);
       setSelectedSessionId(sessionId);
       setHighlightMessageId(messageId ?? null);
       setHighlightToolId(toolCallId ?? null);
@@ -69,7 +92,7 @@ export default function App() {
       }
       setView("sessions");
     },
-    [agentFilter],
+    [agentFilter, sessions],
   );
 
   const selectSessionFromSidebar = useCallback((sessionId: string) => {
@@ -77,6 +100,20 @@ export default function App() {
     setHighlightMessageId(null);
     setHighlightToolId(null);
   }, []);
+
+  const handleRefresh = useCallback(async () => {
+    if (refreshing || isDemoEnv) return;
+    setRefreshing(true);
+    try {
+      const result = await refreshSessions();
+      setSessions(result.sessions);
+      setDemoMode(result.isDemoMode);
+    } catch {
+      // Keep the previous sessions on screen when a rescan fails.
+    } finally {
+      setRefreshing(false);
+    }
+  }, [refreshing]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -99,11 +136,37 @@ export default function App() {
         dateRange={dateRange}
         onDateRangeChange={setDateRange}
         onOpenPalette={() => setPaletteOpen(true)}
+        isDemoMode={demoMode}
+        onRefresh={demoMode ? undefined : handleRefresh}
+        refreshing={refreshing || loading}
       />
-      {view === "overview" ? (
-        <Overview stats={stats} sessions={filteredSessions} onOpenSession={openSession} />
+      {loading ? (
+        <main className="mx-auto flex w-full max-w-[1440px] px-4 py-6 sm:px-6">
+          <div className="flex w-full flex-col items-center justify-center gap-2 rounded-lg border border-line bg-card px-6 py-16 text-center">
+            <p className="text-[15px] font-medium text-primary-text">Loading local sessions…</p>
+            <p className="text-[13px] text-muted-text">Reading sessions from this machine.</p>
+          </div>
+        </main>
+      ) : !demoMode && sessions.length === 0 ? (
+        <main className="mx-auto flex w-full max-w-[1440px] px-4 py-6 sm:px-6">
+          <div className="flex w-full flex-col items-center justify-center gap-2 rounded-lg border border-line bg-card px-6 py-16 text-center">
+            <p className="text-[15px] font-medium text-primary-text">No local sessions found</p>
+            <p className="max-w-md text-[13px] leading-5 text-muted-text">
+              TokenLens found no OpenCode sessions on this machine yet. Run OpenCode locally, then
+              press Refresh to rescan.
+            </p>
+          </div>
+        </main>
+      ) : view === "overview" ? (
+        <Overview
+          stats={stats}
+          sessions={filteredSessions}
+          anchorIso={anchorIso}
+          onOpenSession={openSession}
+        />
       ) : (
         <SessionsView
+          sessions={sessions}
           agentFilter={agentFilter}
           onAgentFilterChange={setAgentFilter}
           selectedSessionId={selectedSessionId}
@@ -115,7 +178,11 @@ export default function App() {
         />
       )}
       {paletteOpen && (
-        <CommandPalette onClose={() => setPaletteOpen(false)} onOpenSession={openSession} />
+        <CommandPalette
+          sessions={sessions}
+          onClose={() => setPaletteOpen(false)}
+          onOpenSession={openSession}
+        />
       )}
     </div>
   );

@@ -12,7 +12,6 @@ import {
 import type { AgentSession } from "@tokenlens/shared";
 import {
   AGENT_SHORT_LABELS,
-  DEMO_ANCHOR_ISO,
   hasContextSpike,
   type ComputedOverviewStats,
 } from "../lib/data";
@@ -46,6 +45,8 @@ const SERIES = [
 interface OverviewProps {
   stats: ComputedOverviewStats;
   sessions: AgentSession[];
+  /** "Now" anchor for relative times (latest session update in the pool). */
+  anchorIso: string;
   onOpenSession: (sessionId: string) => void;
 }
 
@@ -123,7 +124,7 @@ function ModelTooltip({
   );
 }
 
-export function Overview({ stats, sessions, onOpenSession }: OverviewProps) {
+export function Overview({ stats, sessions, anchorIso, onOpenSession }: OverviewProps) {
   const [sortBy, setSortBy] = useState<SortMode>("newest");
   const [sortOpen, setSortOpen] = useState(false);
   const [chartMode, setChartMode] = useState<ChartMode>("tokens");
@@ -503,7 +504,7 @@ export function Overview({ stats, sessions, onOpenSession }: OverviewProps) {
                       {formatUsd(session.estimatedCostUsd)}
                     </td>
                     <td className="py-2.5 pl-3 pr-2 text-right font-mono text-[11px] leading-4 text-muted-text tabular-nums">
-                      {formatRelativeTime(session.updatedAt, DEMO_ANCHOR_ISO)}
+                      {formatRelativeTime(session.updatedAt, anchorIso)}
                     </td>
                     <td className="py-2.5 pr-3 pl-1 text-right">
                       <ChevronRight

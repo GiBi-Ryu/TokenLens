@@ -48,6 +48,7 @@ import {
 import { AgentDot, AgentPill } from "./ui";
 
 interface SessionsViewProps {
+  sessions: AgentSession[];
   agentFilter: AgentFilter;
   onAgentFilterChange: (agent: AgentFilter) => void;
   selectedSessionId: string;
@@ -308,6 +309,7 @@ function ContextChart({
 }
 
 export function SessionsView({
+  sessions,
   agentFilter,
   onAgentFilterChange,
   selectedSessionId,
@@ -323,7 +325,10 @@ export function SessionsView({
   const [flashMessageId, setFlashMessageId] = useState<string | null>(null);
   const flashTimer = useRef<number | null>(null);
 
-  const agentSessions = useMemo(() => getSessions({ agent: agentFilter }), [agentFilter]);
+  const agentSessions = useMemo(
+    () => getSessions({ agent: agentFilter }, sessions),
+    [agentFilter, sessions],
+  );
   const sidebarSessions = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return agentSessions;
@@ -332,7 +337,7 @@ export function SessionsView({
     );
   }, [agentSessions, query]);
 
-  const selectedSession = getSessionById(selectedSessionId);
+  const selectedSession = getSessionById(selectedSessionId, sessions);
   const session: AgentSession | undefined =
     selectedSession && (agentFilter === "all" || selectedSession.agent === agentFilter)
       ? selectedSession

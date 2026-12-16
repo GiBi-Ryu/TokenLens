@@ -3,6 +3,7 @@ import type { AgentSession, OverviewStats } from "@tokenlens/shared";
 import {
   discoverOpenCodeDb,
   listOpenCodeSessions,
+  type OpenCodeDbDiscovery,
 } from "./adapters/opencode.ts";
 
 /**
@@ -11,6 +12,11 @@ import {
  * Binds to 127.0.0.1 only (never 0.0.0.0): under WSL2, localhost forwarding
  * makes http://127.0.0.1:<port> reachable from the Windows browser while
  * keeping the read-only session data off the LAN.
+ *
+ * Parsed sessions are cached in memory (rescanned only on startup or
+ * `POST /api/refresh`) so UI filtering is instant. This server is 100%
+ * decoupled from `shared/mock-data.json` — mock data lives only in the web
+ * demo fallback, never in production parsers.
  */
 const HOST = "127.0.0.1";
 const PORT = Number.parseInt(
@@ -18,6 +24,67 @@ const PORT = Number.parseInt(
   10,
 );
 const LISTEN_PORT = Number.isFinite(PORT) && PORT > 0 ? PORT : 8787;
+
+interface SourceStatus {
+  agent: "opencode";
+  found: boolean;
+  path: string | null;
+  sessionCount: number;
+}
+
+let cachedSessions: AgentSession[] | null = null;
+let cachedDiscovery: OpenCodeDbDiscovery | null = null;
+let cacheLoadedAt: string | null = null;
+
+function buildSources(sessions: AgentSession[], discovery: OpenCodeDbDiscovery): SourceStatus[] {
+  return [
+    {
+      agent: "opencode",
+      found: discovery.dbPath !== null,
+      path: discovery.dbPath,
+      sessionCount: sessions.length,
+    },
+  ];
+}
+
+/** (Re)scan the local OpenCode DB read-only and refresh the in-memory cache. */
+function loadSessions(): { sessions: AgentSession[]; discovery: OpenCodeDbDiscovery; sources: SourceStatus[] } {
+  const discovery = discoverOpenCodeDb();
+  const sessions = discovery.dbPath ? listOpenCodeSessions() : [];
+  cachedSessions = sessions;
+  cachedDiscovery = discovery;
+  cacheLoadedAt = new Date().toISOString();
+  return { sessions, discovery, sources: buildSources(sessions, discovery) };
+}
+
+function getCachedSessions(): { sessions: AgentSession[]; discovery: OpenCodeDbDiscovery; sources: SourceStatus[] } {
+  if (cachedSessions !== null && cachedDiscovery !== null) {
+    return {
+      sessions: cachedSessions,
+      discovery: cachedDiscovery,
+      sources: buildSources(cachedSessions, cachedDiscovery),
+    };
+  }
+  return loadSessions();
+}
+
+function filterSessions(sessions: AgentSession[], agent: string | null, query: string | null): AgentSession[] {
+  let filtered = sessions;
+  // Only the OpenCode adapter exists so far; other agents yield [] until
+  // their adapters land.
+  if (agent !== null && agent !== "opencode" && agent !== "all") {
+    filtered = [];
+  }
+  const q = (query ?? "").trim().toLowerCase();
+  if (q) {
+    filtered = filtered.filter((session) =>
+      `${session.title} ${session.projectPath} ${session.primaryModel} ${session.id}`
+        .toLowerCase()
+        .includes(q),
+    );
+  }
+  return filtered;
+}
 
 function sendJson(res: import("node:http").ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
@@ -72,59 +139,90 @@ function computeOverview(sessions: AgentSession[]): OverviewStats {
   };
 }
 
+function handleHealth(res: import("node:http").ServerResponse): void {
+  const { discovery, sources, sessions } = getCachedSessions();
+  sendJson(res, 200, {
+    ok: true,
+    service: "tokenlens-server",
+    host: HOST,
+    port: LISTEN_PORT,
+    opencodeDbPath: discovery.dbPath,
+    opencodeDbSource: discovery.source,
+    sources,
+    sessionCount: sessions.length,
+    cachedAt: cacheLoadedAt,
+  });
+}
+
 const server = createServer((req, res) => {
   try {
     const url = new URL(req.url ?? "/", `http://${HOST}:${LISTEN_PORT}`);
     const path = url.pathname;
+    const method = req.method ?? "GET";
 
-    if (req.method !== "GET" && req.method !== "HEAD") {
+    // Refresh is the only POST: it rescans the read-only local logs and
+    // rebuilds the in-memory cache; it never writes to the source data.
+    if (path === "/api/refresh") {
+      if (method !== "POST") {
+        sendJson(res, 405, { error: "Method not allowed for /api/refresh (use POST)" });
+        return;
+      }
+      const { sessions, discovery, sources } = loadSessions();
+      sendJson(res, 200, {
+        ok: true,
+        count: sessions.length,
+        sessionCount: sessions.length,
+        sources,
+        opencodeDbPath: discovery.dbPath,
+        opencodeDbSource: discovery.source,
+        refreshedAt: cacheLoadedAt,
+      });
+      return;
+    }
+
+    if (method !== "GET" && method !== "HEAD") {
       sendJson(res, 405, { error: "Method not allowed (read-only server)" });
       return;
     }
 
     if (path === "/health" || path === "/api/health") {
-      const discovery = discoverOpenCodeDb();
-      sendJson(res, 200, {
-        ok: true,
-        service: "tokenlens-server",
-        host: HOST,
-        port: LISTEN_PORT,
-        opencodeDbPath: discovery.dbPath,
-        opencodeDbSource: discovery.source,
-      });
+      handleHealth(res);
       return;
     }
 
     if (path === "/api/sessions") {
-      const agent = url.searchParams.get("agent");
-      // Only the OpenCode adapter exists so far; other agents yield [] until
-      // their Step 4 adapters land (the web UI still runs in demo mode).
-      const sessions =
-        agent === null || agent === "opencode" || agent === "all"
-          ? listOpenCodeSessions()
-          : [];
-      sendJson(res, 200, {
+      const { sessions, discovery, sources } = getCachedSessions();
+      const filtered = filterSessions(
         sessions,
-        count: sessions.length,
-        opencodeDbPath: discoverOpenCodeDb().dbPath,
+        url.searchParams.get("agent"),
+        url.searchParams.get("q"),
+      );
+      sendJson(res, 200, {
+        sessions: filtered,
+        count: filtered.length,
+        sessionCount: filtered.length,
+        sources,
+        opencodeDbPath: discovery.dbPath,
       });
       return;
     }
 
     if (path === "/api/overview") {
-      const agent = url.searchParams.get("agent");
-      const sessions =
-        agent === null || agent === "opencode" || agent === "all"
-          ? listOpenCodeSessions()
-          : [];
-      sendJson(res, 200, computeOverview(sessions));
+      const { sessions } = getCachedSessions();
+      const filtered = filterSessions(
+        sessions,
+        url.searchParams.get("agent"),
+        url.searchParams.get("q"),
+      );
+      sendJson(res, 200, computeOverview(filtered));
       return;
     }
 
     const sessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(path);
     if (sessionMatch) {
       const id = decodeURIComponent(sessionMatch[1] ?? "");
-      const session = listOpenCodeSessions().find((s) => s.id === id);
+      const { sessions } = getCachedSessions();
+      const session = sessions.find((s) => s.id === id);
       if (!session) {
         sendJson(res, 404, { error: "Session not found" });
         return;
@@ -151,4 +249,12 @@ server.listen(LISTEN_PORT, HOST, () => {
           + (discovery.wslFallbackScanned ? " + WSL Windows fallback" : "")
           + "); web UI remains in demo mode",
   );
+  try {
+    const { sessions } = loadSessions();
+    console.log(`Cached ${sessions.length} session(s) in memory (POST /api/refresh to rescan)`);
+  } catch (error) {
+    console.error(
+      `Failed to preload sessions: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 });

@@ -3,8 +3,7 @@ import { CornerDownLeft, FileText, Search, SearchX, Terminal, X } from "lucide-r
 import type { AgentName, AgentSession } from "@tokenlens/shared";
 import {
   AGENT_SHORT_LABELS,
-  DEMO_ANCHOR_ISO,
-  getAllSessions,
+  getAnchorIso,
   turnNumberForMessage,
 } from "../lib/data";
 import { formatCompact, formatRelativeTime } from "../lib/format";
@@ -27,6 +26,7 @@ interface PaletteItem {
 }
 
 interface CommandPaletteProps {
+  sessions: AgentSession[];
   onClose: () => void;
   onOpenSession: (sessionId: string, messageId?: string, toolCallId?: string) => void;
 }
@@ -55,7 +55,7 @@ function Highlight({ text, query }: { text: string; query: string }) {
   return <>{parts}</>;
 }
 
-function buildResults(query: string, sessions: AgentSession[]) {
+function buildResults(query: string, sessions: AgentSession[], anchorIso: string) {
   const q = query.trim().toLowerCase();
   const sessionItems: PaletteItem[] = [];
   const commandItems: PaletteItem[] = [];
@@ -70,7 +70,7 @@ function buildResults(query: string, sessions: AgentSession[]) {
         title: session.title,
         subtitle: session.title,
         agent: session.agent,
-        meta: `${formatCompact(session.totalTokens.total)} tok · ${formatRelativeTime(session.updatedAt, DEMO_ANCHOR_ISO)}`,
+        meta: `${formatCompact(session.totalTokens.total)} tok · ${formatRelativeTime(session.updatedAt, anchorIso)}`,
       });
     }
     return { sessions: sessionItems, commands: commandItems, files: [] as PaletteItem[] };
@@ -89,7 +89,7 @@ function buildResults(query: string, sessions: AgentSession[]) {
         title: session.title,
         subtitle: session.title,
         agent: session.agent,
-        meta: `${formatCompact(session.totalTokens.total)} tok · ${formatRelativeTime(session.updatedAt, DEMO_ANCHOR_ISO)}`,
+        meta: `${formatCompact(session.totalTokens.total)} tok · ${formatRelativeTime(session.updatedAt, anchorIso)}`,
       };
       if (promptMessage && !titleMatch) item.messageId = promptMessage.id;
       if (promptMessage) item.messageId = promptMessage.id;
@@ -159,19 +159,23 @@ function buildResults(query: string, sessions: AgentSession[]) {
   return { sessions: sessionItems, commands: commandItems, files };
 }
 
-export function CommandPalette({ onClose, onOpenSession }: CommandPaletteProps) {
+export function CommandPalette({ sessions, onClose, onOpenSession }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState<Scope>("all");
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
-  const allSessions = useMemo(() => getAllSessions(), []);
+  const allSessions = sessions;
+  const anchorIso = useMemo(() => getAnchorIso(allSessions), [allSessions]);
 
   useEffect(() => {
     inputRef.current?.focus();
     inputRef.current?.select();
   }, []);
 
-  const results = useMemo(() => buildResults(query, allSessions), [query, allSessions]);
+  const results = useMemo(
+    () => buildResults(query, allSessions, anchorIso),
+    [query, allSessions, anchorIso],
+  );
 
   const visibleItems = useMemo<PaletteItem[]>(() => {
     if (scope === "sessions") return results.sessions;

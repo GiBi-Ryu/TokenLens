@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, Search } from "lucide-react";
+import { Check, ChevronDown, RefreshCw, Search } from "lucide-react";
 import {
   AGENT_ORDER,
   AGENT_SHORT_LABELS,
-  isDemoMode,
   type AgentFilter,
   type DateRangeFilter,
 } from "../lib/data";
@@ -25,6 +24,11 @@ interface NavbarProps {
   dateRange: DateRangeFilter;
   onDateRangeChange: (range: DateRangeFilter) => void;
   onOpenPalette: () => void;
+  /** True in demo/fallback mode; false when rendering live local sessions. */
+  isDemoMode: boolean;
+  /** Rescan local logs (`POST /api/refresh`) and reload sessions in place. */
+  onRefresh?: (() => void) | undefined;
+  refreshing?: boolean;
 }
 
 export function Navbar({
@@ -35,6 +39,9 @@ export function Navbar({
   dateRange,
   onDateRangeChange,
   onOpenPalette,
+  isDemoMode,
+  onRefresh,
+  refreshing = false,
 }: NavbarProps) {
   const [dateOpen, setDateOpen] = useState(false);
   const dateRef = useRef<HTMLDivElement>(null);
@@ -183,11 +190,34 @@ export function Navbar({
             </Kbd>
           </button>
 
-          {isDemoMode && (
+          {isDemoMode ? (
             <span className="hidden h-8 items-center gap-1.5 rounded-lg border border-line bg-well px-2.5 text-[12px] text-secondary-text sm:inline-flex">
               <span className="h-1.5 w-1.5 rounded-full bg-warn" aria-hidden="true" />
               <span>Demo Mode</span>
             </span>
+          ) : (
+            <>
+              <span className="hidden h-8 items-center gap-1.5 rounded-lg border border-line bg-well px-2.5 text-[12px] text-secondary-text sm:inline-flex">
+                <span className="h-1.5 w-1.5 rounded-full bg-ok" aria-hidden="true" />
+                <span>Local · Live</span>
+              </span>
+              {onRefresh && (
+                <button
+                  type="button"
+                  onClick={() => onRefresh()}
+                  disabled={refreshing}
+                  aria-label="Refresh local sessions"
+                  title="Refresh local sessions"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-well text-secondary-text transition-colors duration-150 hover:bg-hover hover:text-primary-text disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  <RefreshCw
+                    size={14}
+                    strokeWidth={1.5}
+                    className={refreshing ? "animate-spin" : undefined}
+                  />
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>

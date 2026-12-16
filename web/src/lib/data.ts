@@ -2,14 +2,28 @@ import type { AgentName, AgentSession, OverviewStats, SessionMessage } from "@to
 import mockData from "../../../shared/mock-data.json";
 
 /**
- * Demo data layer (Step 3).
+ * Data layer (Steps 3–4).
  *
- * Step 4 can replace the body of `getSessions` / `getOverviewStats` /
- * `getSessionById` with `fetch('/api/...')` calls — the UI components only
- * depend on these functions and the shared shapes, never on the JSON file.
- * Mock data stays isolated here and never leaks into production parsers.
+ * On startup the app loads live sessions asynchronously from
+ * `GET /api/sessions` (via the Vite proxy / same origin). When
+ * `VITE_DEMO_MODE === 'true'` the fetch is skipped and mock data is used
+ * immediately; when the fetch fails we fall back cleanly to the mock
+ * dataset with `isDemoMode === true`. Mock data stays isolated in this
+ * module (and `shared/mock-data.json`) and never leaks into server parsers.
+ *
+ * The pure selectors (`getSessions`, `getOverviewStats`, …) accept an
+ * optional explicit session pool so React components pass their current
+ * (possibly live) sessions instead of reading module state implicitly.
  */
-export const isDemoMode = true as const;
+/** Env-forced demo mode: skip the live fetch entirely. */
+export const isDemoEnv = import.meta.env.VITE_DEMO_MODE === "true";
+
+/**
+ * Live binding: starts true (safe demo default) and flips to false only
+ * after a successful `/api/sessions` load. React state in App mirrors this
+ * for rendering; Navbar receives it as a prop.
+ */
+export let isDemoMode = true;
 
 export type AgentFilter = AgentName | "all";
 export type DateRangeFilter = "7d" | "30d" | "all";
@@ -49,9 +63,10 @@ interface MockDataShape {
 }
 
 const data = mockData as unknown as MockDataShape;
-const ALL_SESSIONS: AgentSession[] = [...data.sessions].sort((a, b) =>
+export const MOCK_SESSIONS: AgentSession[] = [...data.sessions].sort((a, b) =>
   b.updatedAt.localeCompare(a.updatedAt),
 );
+const ALL_SESSIONS = MOCK_SESSIONS;
 
 /** Deterministic "now" for demo relative times / date ranges: latest session update. */
 export const DEMO_ANCHOR_ISO: string =
@@ -59,25 +74,121 @@ export const DEMO_ANCHOR_ISO: string =
   "2026-12-15T08:21:44.000Z";
 export const DEMO_NOW = new Date(DEMO_ANCHOR_ISO);
 
-function dateRangeStart(dateRange: DateRangeFilter): number | null {
-  if (dateRange === "all") return null;
-  const days = dateRange === "7d" ? 7 : 30;
-  return DEMO_NOW.getTime() - days * 24 * 60 * 60 * 1000;
+/** Anchor for relative times/date windows: latest update in the pool (demo anchor when empty). */
+export function getAnchorIso(sessions?: AgentSession[]): string {
+  const pool = sessions ?? ALL_SESSIONS;
+  return (
+    pool.reduce((max, s) => (s.updatedAt > max ? s.updatedAt : max), "") || DEMO_ANCHOR_ISO
+  );
 }
 
-function matchesDateRange(session: AgentSession, dateRange: DateRangeFilter): boolean {
-  const start = dateRangeStart(dateRange);
+/** Mutable module store mirroring the last loaded pool (used by no-arg selectors). */
+let activeSessions: AgentSession[] = [...ALL_SESSIONS];
+
+export interface LoadSessionsResult {
+  sessions: AgentSession[];
+  isDemoMode: boolean;
+  source: "live" | "demo";
+}
+
+function sortByUpdatedDesc(sessions: AgentSession[]): AgentSession[] {
+  return [...sessions].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+async function fetchLiveSessions(): Promise<AgentSession[]> {
+  const response = await fetch("/api/sessions");
+  if (!response.ok) throw new Error(`/api/sessions failed: ${response.status}`);
+  const payload: unknown = await response.json();
+  const sessions =
+    Array.isArray(payload)
+      ? payload
+      : Array.isArray((payload as { sessions?: unknown })?.sessions)
+        ? ((payload as { sessions: unknown[] }).sessions as AgentSession[])
+        : null;
+  if (!sessions) throw new Error("/api/sessions returned an unexpected shape");
+  return sortByUpdatedDesc(sessions as AgentSession[]);
+}
+
+/**
+ * Load sessions on app startup. Demo env skips the fetch; a failed fetch
+ * falls back to mock data with `isDemoMode === true`.
+ */
+export async function loadSessions(): Promise<LoadSessionsResult> {
+  if (isDemoEnv) {
+    isDemoMode = true;
+    activeSessions = [...ALL_SESSIONS];
+    return { sessions: activeSessions, isDemoMode: true, source: "demo" };
+  }
+  try {
+    const sessions = await fetchLiveSessions();
+    isDemoMode = false;
+    activeSessions = sessions;
+    return { sessions, isDemoMode: false, source: "live" };
+  } catch {
+    isDemoMode = true;
+    activeSessions = [...ALL_SESSIONS];
+    return { sessions: activeSessions, isDemoMode: true, source: "demo" };
+  }
+}
+
+/**
+ * Rescan local logs via `POST /api/refresh`, then reload sessions — updates
+ * the dashboard without a page reload. Throws on failure so callers can
+ * keep the previous sessions on screen.
+ */
+export async function refreshSessions(): Promise<LoadSessionsResult> {
+  if (isDemoEnv) {
+    isDemoMode = true;
+    activeSessions = [...ALL_SESSIONS];
+    return { sessions: activeSessions, isDemoMode: true, source: "demo" };
+  }
+  const response = await fetch("/api/refresh", { method: "POST" });
+  if (!response.ok) throw new Error(`/api/refresh failed: ${response.status}`);
+  const sessions = await fetchLiveSessions();
+  isDemoMode = false;
+  activeSessions = sessions;
+  return { sessions, isDemoMode: false, source: "live" };
+}
+
+/** Default selected session: one with a context spike, else the largest, else newest. */
+export function pickInitialSessionId(sessions: AgentSession[]): string {
+  const spikeSession = sessions.find((s) => {
+    let prev: number | null = null;
+    for (const m of s.messages) {
+      if (m.role !== "assistant" || m.contextSize === undefined) continue;
+      if (prev !== null && prev > 0 && m.contextSize - prev >= 50_000 && m.contextSize / prev >= 1.8) {
+        return true;
+      }
+      prev = m.contextSize;
+    }
+    return false;
+  });
+  if (spikeSession) return spikeSession.id;
+  const largest = [...sessions].sort((a, b) => b.totalTokens.total - a.totalTokens.total)[0];
+  return largest?.id ?? sessions[0]?.id ?? "";
+}
+
+function dateRangeStart(dateRange: DateRangeFilter, anchorIso: string): number | null {
+  if (dateRange === "all") return null;
+  const days = dateRange === "7d" ? 7 : 30;
+  return new Date(anchorIso).getTime() - days * 24 * 60 * 60 * 1000;
+}
+
+function matchesDateRange(session: AgentSession, dateRange: DateRangeFilter, anchorIso: string): boolean {
+  const start = dateRangeStart(dateRange, anchorIso);
   if (start === null) return true;
   return new Date(session.startedAt).getTime() >= start;
 }
 
-export function getSessions(filters: SessionFilters = {}): AgentSession[] {
+export function getSessions(filters: SessionFilters = {}, source?: AgentSession[]): AgentSession[] {
+  const pool = source ?? activeSessions;
+  const anchorIso = getAnchorIso(pool);
   const agent = filters.agent ?? "all";
   const dateRange = filters.dateRange ?? "all";
   const query = (filters.query ?? "").trim().toLowerCase();
-  return ALL_SESSIONS.filter((session) => {
+  return pool.filter((session) => {
     if (agent !== "all" && session.agent !== agent) return false;
-    if (!matchesDateRange(session, dateRange)) return false;
+    if (!matchesDateRange(session, dateRange, anchorIso)) return false;
     if (query) {
       const haystack = `${session.title} ${session.projectPath} ${session.primaryModel}`.toLowerCase();
       if (!haystack.includes(query)) return false;
@@ -86,12 +197,12 @@ export function getSessions(filters: SessionFilters = {}): AgentSession[] {
   });
 }
 
-export function getSessionById(id: string): AgentSession | undefined {
-  return ALL_SESSIONS.find((session) => session.id === id);
+export function getSessionById(id: string, source?: AgentSession[]): AgentSession | undefined {
+  return (source ?? activeSessions).find((session) => session.id === id);
 }
 
-export function getAllSessions(): AgentSession[] {
-  return [...ALL_SESSIONS];
+export function getAllSessions(source?: AgentSession[]): AgentSession[] {
+  return [...(source ?? activeSessions)];
 }
 
 export interface ModelBreakdown {
@@ -130,8 +241,10 @@ function isoDateDaysBefore(anchorIso: string, daysAgo: number): string {
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
 }
 
-export function getOverviewStats(filters: SessionFilters = {}): ComputedOverviewStats {
-  const sessions = getSessions({ agent: filters.agent ?? "all", dateRange: filters.dateRange ?? "all" });
+export function getOverviewStats(filters: SessionFilters = {}, source?: AgentSession[]): ComputedOverviewStats {
+  const pool = source ?? activeSessions;
+  const anchorIso = getAnchorIso(pool);
+  const sessions = getSessions({ agent: filters.agent ?? "all", dateRange: filters.dateRange ?? "all" }, pool);
   const dateRange = filters.dateRange ?? "all";
 
   let input = 0;
@@ -203,7 +316,7 @@ export function getOverviewStats(filters: SessionFilters = {}): ComputedOverview
   const windowDays = dateRange === "7d" ? 7 : 30;
   const dailyActivity: OverviewStats["dailyActivity"] = [];
   for (let offset = windowDays - 1; offset >= 0; offset -= 1) {
-    const date = isoDateDaysBefore(DEMO_ANCHOR_ISO, offset);
+    const date = isoDateDaysBefore(anchorIso, offset);
     const entry = byDay.get(date);
     dailyActivity.push({ date, tokens: entry?.tokens ?? 0, sessions: entry?.sessions ?? 0 });
   }
