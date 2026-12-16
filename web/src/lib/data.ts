@@ -1,4 +1,4 @@
-import type { AgentId, AgentName, AgentSession, DetectionResult, OverviewStats, SessionMessage } from "@tokenlens/shared";
+import type { AgentId, AgentName, AgentSession, DetectionResult, OverviewStats, SessionMessage, TokenUsage } from "@tokenlens/shared";
 import { SUPPORTED_AGENTS, getAgentName, normalizeLegacyAgentId } from "@tokenlens/shared";
 import mockData from "../../../shared/mock-data.json";
 
@@ -347,6 +347,58 @@ export function inferProviderLabel(model: string | undefined, explicit?: string 
   return "";
 }
 
+/** Canonical key for exact model comparisons (trim + case-insensitive; never strips provider prefixes). */
+export function normalizeModelKey(model: string | null | undefined): string {
+  return (model ?? "").trim().toLowerCase();
+}
+
+/** Normalize a model filter value; empty and "all" mean no single-model filter. */
+export function normalizeModelFilter(model: string | null | undefined): string {
+  const key = normalizeModelKey(model);
+  return key && key !== "all" ? key : "";
+}
+
+function sessionMatchesModel(session: AgentSession, modelKey: string): boolean {
+  if (!modelKey) return true;
+  if (normalizeModelKey(session.primaryModel) === modelKey) return true;
+  return session.messages.some((message) => normalizeModelKey(message.model) === modelKey);
+}
+
+/**
+ * Distinct real model keys across the full session pool (primary + message models),
+ * deduped case-insensitively and sorted for the MODEL dropdown.
+ */
+export function getModelOptions(sessions: AgentSession[]): string[] {
+  const byKey = new Map<string, string>();
+  const add = (value: string | undefined): void => {
+    const display = (value ?? "").trim();
+    const key = normalizeModelKey(display);
+    if (!key || key === "all" || byKey.has(key)) return;
+    byKey.set(key, display);
+  };
+  for (const session of sessions) {
+    add(session.primaryModel);
+    for (const message of session.messages) add(message.model);
+  }
+  return [...byKey.values()].sort((a, b) => a.localeCompare(b));
+}
+
+/** Distinct providers (explicit or inferred) across the full session pool. */
+export function getProviderOptions(sessions: AgentSession[]): string[] {
+  const providers = new Set<string>();
+  const add = (provider: string | undefined): void => {
+    const value = (provider ?? "").trim();
+    if (value) providers.add(value);
+  };
+  for (const session of sessions) {
+    add(session.provider ?? inferProviderLabel(session.primaryModel));
+    for (const message of session.messages) {
+      add(message.provider ?? inferProviderLabel(message.model ?? session.primaryModel));
+    }
+  }
+  return [...providers].sort((a, b) => a.localeCompare(b));
+}
+
 /** Default selected session: one with a context spike, else the largest, else newest. */
 export function pickInitialSessionId(sessions: AgentSession[]): string {
   const spikeSession = sessions.find((s) => {
@@ -384,13 +436,13 @@ export function getSessions(filters: SessionFilters = {}, source?: AgentSession[
   const agent = agentRaw === "all" ? "all" : (normalizeLegacyAgentId(String(agentRaw)) ?? String(agentRaw));
   const dateRange = filters.dateRange ?? "all";
   const query = (filters.query ?? "").trim().toLowerCase();
-  const modelQ = (filters.model ?? "").trim().toLowerCase();
+  const modelKey = normalizeModelFilter(filters.model);
   const providerQ = (filters.provider ?? "").trim().toLowerCase();
   const accountingQ = (filters.accounting ?? "all").toString();
   return pool.filter((session) => {
     if (agent !== "all" && normalizeLegacyAgentId(session.agent) !== agent && session.agent !== agent) return false;
     if (!matchesDateRange(session, dateRange, anchorIso)) return false;
-    if (modelQ && modelQ !== "all" && !session.primaryModel.toLowerCase().includes(modelQ) && !session.messages.some((m) => (m.model ?? "").toLowerCase().includes(modelQ))) return false;
+    if (modelKey && !sessionMatchesModel(session, modelKey)) return false;
     if (providerQ && providerQ !== "all") {
       const prov = (session.provider ?? inferProviderLabel(session.primaryModel)).toLowerCase();
       const msgProv = session.messages.some((m) => ((m.provider ?? inferProviderLabel(m.model ?? session.primaryModel)).toLowerCase() === providerQ));
@@ -448,6 +500,85 @@ export interface ComputedOverviewStats extends OverviewStats {
   byProviderBreakdown: { provider: string; tokens: number; costUsd: number; sessions: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; reasoningTokens: number }[];
 }
 
+interface SessionUsageSlice {
+  tokens: TokenUsage;
+  costUsd: number;
+  provider: string;
+}
+
+function emptyTokenUsage(): TokenUsage {
+  return { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+}
+
+function addTokenUsage(target: TokenUsage, source: TokenUsage): void {
+  target.input += source.input;
+  target.output += source.output;
+  target.reasoning += source.reasoning;
+  target.cacheRead += source.cacheRead;
+  target.cacheWrite += source.cacheWrite;
+  target.total += source.total;
+}
+
+/**
+ * Return the usage attributable to `selectedModelKey` for one session.
+ * Single-model sessions use their session aggregate; mixed-model sessions
+ * with per-message token records are sliced to messages matching the exact key.
+ */
+function sessionUsageSlice(session: AgentSession, selectedModelKey: string): SessionUsageSlice | null {
+  const primaryKey = normalizeModelKey(session.primaryModel);
+  const sessionProvider = session.provider ?? inferProviderLabel(session.primaryModel) ?? "";
+  if (!selectedModelKey) {
+    return { tokens: session.totalTokens, costUsd: session.estimatedCostUsd, provider: sessionProvider };
+  }
+
+  const explicitMessageModelKeys = new Set(
+    session.messages
+      .map((message) => normalizeModelKey(message.model))
+      .filter((key) => key.length > 0),
+  );
+  const hasMixedMessageModels = [...explicitMessageModelKeys].some((key) => key !== primaryKey);
+
+  if (!hasMixedMessageModels) {
+    return primaryKey === selectedModelKey
+      ? { tokens: session.totalTokens, costUsd: session.estimatedCostUsd, provider: sessionProvider }
+      : null;
+  }
+
+  const tokenMessages = session.messages.filter((message) => message.tokens && message.tokens.total > 0);
+  if (tokenMessages.length === 0) {
+    return primaryKey === selectedModelKey
+      ? { tokens: session.totalTokens, costUsd: session.estimatedCostUsd, provider: sessionProvider }
+      : null;
+  }
+
+  const matchingMessages = tokenMessages.filter(
+    (message) => normalizeModelKey(message.model ?? session.primaryModel) === selectedModelKey,
+  );
+  if (matchingMessages.length === 0) {
+    return null;
+  }
+
+  const tokens = emptyTokenUsage();
+  let explicitCost = 0;
+  let hasExplicitCost = false;
+  let provider = "";
+  for (const message of matchingMessages) {
+    if (!message.tokens) continue;
+    addTokenUsage(tokens, message.tokens);
+    if (typeof message.estimatedCostUsd === "number" && Number.isFinite(message.estimatedCostUsd)) {
+      explicitCost += message.estimatedCostUsd;
+      hasExplicitCost = true;
+    }
+    if (!provider) provider = message.provider ?? inferProviderLabel(message.model ?? session.primaryModel) ?? "";
+  }
+  let costUsd = explicitCost;
+  if (!hasExplicitCost) {
+    const allMessageTokens = tokenMessages.reduce((sum, message) => sum + (message.tokens?.total ?? 0), 0);
+    costUsd = allMessageTokens > 0 ? session.estimatedCostUsd * (tokens.total / allMessageTokens) : 0;
+  }
+  return { tokens, costUsd, provider: provider || sessionProvider || "unknown" };
+}
+
 function isoDateDaysBefore(anchorIso: string, daysAgo: number): string {
   const d = new Date(new Date(anchorIso).getTime() - daysAgo * 24 * 60 * 60 * 1000);
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -459,6 +590,8 @@ export function getOverviewStats(filters: SessionFilters = {}, source?: AgentSes
   const anchorIso = getAnchorIso(pool);
   const sessions = getSessions({ agent: filters.agent ?? "all", dateRange: filters.dateRange ?? "all", model: filters.model, provider: filters.provider, accounting: filters.accounting }, pool);
   const dateRange = filters.dateRange ?? "all";
+  const selectedModelKey = normalizeModelFilter(filters.model);
+  const selectedModelDisplay = selectedModelKey ? ((filters.model ?? "").trim() || selectedModelKey) : "";
 
   let input = 0;
   let output = 0;
@@ -468,6 +601,7 @@ export function getOverviewStats(filters: SessionFilters = {}, source?: AgentSes
   let totalTokens = 0;
   let estimatedCostUsd = 0;
   let messageCount = 0;
+  let sessionCount = 0;
   const agentsPresent = new Set<AgentId>();
   const byDay = new Map<string, { tokens: number; sessions: number }>();
   const breakdown = new Map<string, ModelBreakdown>();
@@ -475,15 +609,19 @@ export function getOverviewStats(filters: SessionFilters = {}, source?: AgentSes
   const byProviderMap = new Map<string, { provider: string; tokens: number; costUsd: number; sessions: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; reasoningTokens: number }>();
 
   for (const session of sessions) {
-    const t = session.totalTokens;
+    const usage = sessionUsageSlice(session, selectedModelKey);
+    if (!usage) continue;
+    const t = usage.tokens;
+    const costUsd = usage.costUsd;
     input += t.input;
     output += t.output;
     reasoning += t.reasoning;
     cacheRead += t.cacheRead;
     cacheWrite += t.cacheWrite;
     totalTokens += t.total;
-    estimatedCostUsd += session.estimatedCostUsd;
+    estimatedCostUsd += costUsd;
     messageCount += session.messages.length;
+    sessionCount += 1;
     agentsPresent.add(session.agent);
 
     const day = session.startedAt.slice(0, 10);
@@ -492,13 +630,14 @@ export function getOverviewStats(filters: SessionFilters = {}, source?: AgentSes
     existingDay.sessions += 1;
     byDay.set(day, existingDay);
 
-    const key = `${session.agent}:${session.primaryModel}`;
+    const rowModel = selectedModelKey ? selectedModelDisplay : session.primaryModel;
+    const key = `${session.agent}:${normalizeModelKey(rowModel) || rowModel}`;
     const row =
       breakdown.get(key) ??
       ({
-        model: session.primaryModel,
+        model: rowModel,
         agent: session.agent,
-        label: `${session.primaryModel} · ${AGENT_SHORT_LABELS[session.agent]}`,
+        label: `${rowModel} · ${AGENT_SHORT_LABELS[session.agent]}`,
         tokens: 0,
         costUsd: 0,
         input: 0,
@@ -517,20 +656,20 @@ export function getOverviewStats(filters: SessionFilters = {}, source?: AgentSes
     row.output += t.output;
     row.reasoning += t.reasoning;
     row.tokens += t.total;
-    row.costUsd += session.estimatedCostUsd;
+    row.costUsd += costUsd;
     row.sessions += 1;
     if (t.total > 0) {
-      row.inputCost += session.estimatedCostUsd * (t.input / t.total);
-      row.cacheCost += session.estimatedCostUsd * (cacheForModel / t.total);
-      row.outputCost += session.estimatedCostUsd * (t.output / t.total);
-      row.reasoningCost += session.estimatedCostUsd * (t.reasoning / t.total);
+      row.inputCost += costUsd * (t.input / t.total);
+      row.cacheCost += costUsd * (cacheForModel / t.total);
+      row.outputCost += costUsd * (t.output / t.total);
+      row.reasoningCost += costUsd * (t.reasoning / t.total);
     }
     breakdown.set(key, row);
     const aRow = byAgentMap.get(session.agent) ?? { agent: session.agent, name: agentLabel(session.agent), tokens: 0, costUsd: 0, sessions: 0 };
-    aRow.tokens += t.total; aRow.costUsd += session.estimatedCostUsd; aRow.sessions += 1; byAgentMap.set(session.agent, aRow);
-    const prov = session.provider ?? inferProviderLabel(session.primaryModel) ?? "unknown";
+    aRow.tokens += t.total; aRow.costUsd += costUsd; aRow.sessions += 1; byAgentMap.set(session.agent, aRow);
+    const prov = usage.provider || "unknown";
     const pRow = byProviderMap.get(prov) ?? { provider: prov || "unknown", tokens: 0, costUsd: 0, sessions: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 };
-    pRow.tokens += t.total; pRow.costUsd += session.estimatedCostUsd; pRow.sessions += 1;
+    pRow.tokens += t.total; pRow.costUsd += costUsd; pRow.sessions += 1;
     pRow.inputTokens += t.input; pRow.outputTokens += t.output; pRow.cacheReadTokens += t.cacheRead; pRow.cacheWriteTokens += t.cacheWrite; pRow.reasoningTokens += t.reasoning;
     byProviderMap.set(prov, pRow);
   }
@@ -553,7 +692,7 @@ export function getOverviewStats(filters: SessionFilters = {}, source?: AgentSes
     cacheHitRate: denom > 0 ? cacheRead / denom : 0,
     estimatedCostUsd,
     estCostUsd: estimatedCostUsd,
-    totalSessions: sessions.length,
+    totalSessions: sessionCount,
     dailyActivity,
     byModel: byModelBreakdown.map((row) => ({
       model: row.model,

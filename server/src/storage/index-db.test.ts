@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { IndexDb } from "./index-db.ts";
 import { stableRecordId } from "../scanner/dedup.ts";
-import type { NormalizedUsage } from "@tokenlens/shared";
+import type { AgentSession, NormalizedUsage } from "@tokenlens/shared";
 
 const dirs: string[] = [];
 afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
@@ -67,6 +67,45 @@ describe("IndexDb", () => {
       expect(db.getSession("s1")?.title).toBe("T");
       expect(db.getSession("claude-code:s1")?.title).toBe("T");
       expect(db.getSession("claude:s1")?.title).toBe("T");
+    } finally { db.close(); }
+  });
+  it("filters a single model strictly by exact key (no prefix or sibling match)", () => {
+    const db = new IndexDb(":memory:");
+    try {
+      const timestamp = "2026-01-01T10:00:00.000Z";
+      const model = (id: string, name: string, total: number, cost: number): NormalizedUsage =>
+        rec(id, { model: name, timestamp, totalTokens: total, inputTokens: total, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, cost });
+      const session = (id: string, name: string): AgentSession => ({
+        id, agent: "claude-code", title: id, projectPath: "/tmp",
+        startedAt: timestamp, updatedAt: timestamp, primaryModel: name,
+        totalTokens: { input: 1, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 1 },
+        estimatedCostUsd: 0.001, filesTouched: [], messages: [],
+      });
+
+      db.upsertUsage([
+        model("exact", "deepseek-v4.1-flash", 1000, 0.001),
+        model("prefixed", "opencode-go/deepseek-v4.1-flash", 2000, 0.002),
+        model("sibling", "deepseek-v4.1-flash-lite", 3000, 0.003),
+      ]);
+      db.upsertSessions([
+        session("s-exact", "deepseek-v4.1-flash"),
+        session("s-prefixed", "opencode-go/deepseek-v4.1-flash"),
+        session("s-sibling", "deepseek-v4.1-flash-lite"),
+      ]);
+
+      expect(db.queryUsage({ model: "deepseek-v4.1-flash" }).map((r) => r.model)).toEqual(["deepseek-v4.1-flash"]);
+      expect(db.countUsage({ model: "deepseek-v4.1-flash" })).toBe(1);
+      expect(db.queryUsage({ model: "all" })).toHaveLength(3);
+
+      const ov = db.overview({ model: "deepseek-v4.1-flash" });
+      expect(ov.totalTokens).toBe(1000);
+      expect(ov.totalSessions).toBe(1);
+      expect(ov.byModel).toHaveLength(1);
+      expect(ov.byModel[0]).toMatchObject({ model: "deepseek-v4.1-flash", agent: "claude-code", tokens: 1000 });
+      expect(ov.dailyActivity).toEqual([{ date: "2026-01-01", tokens: 1000, sessions: 1 }]);
+
+      expect(db.listSessions({ model: "deepseek-v4.1-flash" }).map((s) => s.id)).toEqual(["s-exact"]);
+      expect(db.listSessions({ model: "all" })).toHaveLength(3);
     } finally { db.close(); }
   });
 });

@@ -209,7 +209,8 @@ export class IndexDb {
     let sessions = rows.map((r) => { try { return JSON.parse(r.payload_json) as AgentSession; } catch { return null; } }).filter(Boolean) as AgentSession[];
     const agent = q.agent ? normalizeLegacyAgentId(q.agent) : null;
     if (q.agent && q.agent !== "all") sessions = agent ? sessions.filter((s) => normalizeLegacyAgentId(s.agent) === agent) : [];
-    if (q.model) sessions = sessions.filter((s) => (s.primaryModel ?? "").toLowerCase().includes(q.model!.toLowerCase()) || s.messages.some((m) => (m.model ?? "").toLowerCase().includes(q.model!.toLowerCase())));
+    const modelKey = normalizeModelFilter(q.model);
+    if (modelKey) sessions = sessions.filter((s) => sessionMatchesModel(s, modelKey));
     if (q.provider) sessions = sessions.filter((s) => (s.provider ?? "").toLowerCase() === q.provider!.toLowerCase() || s.messages.some((m) => (m.provider ?? "").toLowerCase() === q.provider!.toLowerCase()));
     if (q.accounting) sessions = sessions.filter((s) => s.accounting === q.accounting || s.messages.some((m) => m.accounting === q.accounting));
     if (q.from) sessions = sessions.filter((s) => s.startedAt >= q.from!);
@@ -262,13 +263,24 @@ export class IndexDb {
     const buckets = bucketize(usageRows, granularity);
     const cost = n(agg.cost);
     // Session totals from sessions_cache honoring agent filter when usage is empty
+    const hasSessionFilter = Boolean(
+      (q.agent && q.agent !== "all") ||
+      normalizeModelFilter(q.model) ||
+      (q.provider && q.provider !== "all") ||
+      (q.accounting && q.accounting !== "all") ||
+      q.from ||
+      q.to,
+    );
     const sessCountRow = this.db.prepare("SELECT COUNT(*) as c FROM sessions_cache").get() as { c: number } | undefined;
+    const totalSessions = hasSessionFilter
+      ? this.listSessions({ agent: q.agent, model: q.model, provider: q.provider, accounting: q.accounting, from: q.from, to: q.to }).length
+      : Number(sessCountRow?.c ?? 0);
     return {
       totalTokens: total,
       inputTokens: inp, outputTokens: n(agg.outp), cacheReadTokens: cr, cacheWriteTokens: cw, reasoningTokens: n(agg.reas),
       cacheHitRate: denom > 0 ? cr / denom : 0,
       estimatedCostUsd: cost, estCostUsd: cost,
-      totalSessions: Number(sessCountRow?.c ?? 0),
+      totalSessions,
       dailyActivity: buckets.map((b) => ({ date: b.date, tokens: b.tokens, sessions: b.sessions })),
       byModel: byModelRows.map((r) => ({ model: String(r.model), agent: (normalizeLegacyAgentId(String(r.agent_id)) ?? String(r.agent_id)) as never, tokens: n(r.tokens), costUsd: n(r.cost_usd) })),
       byAgent: byAgentRows.map((r) => ({ agent: (normalizeLegacyAgentId(String(r.agent_id)) ?? String(r.agent_id)) as never, name: String(r.agent_name ?? r.agent_id), tokens: n(r.tokens), costUsd: n(r.cost_usd), sessions: n(r.sessions), records: n(r.records) })),
@@ -301,13 +313,29 @@ export class IndexDb {
 function num(v: number | undefined): number { return typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.floor(v)) : 0; }
 function n(v: unknown): number { return typeof v === "number" && Number.isFinite(v) ? v : 0; }
 
+function normalizeModelValue(model: string | null | undefined): string {
+  return (model ?? "").trim().toLowerCase();
+}
+
+function normalizeModelFilter(model: string | null | undefined): string {
+  const key = normalizeModelValue(model);
+  return key && key !== "all" ? key : "";
+}
+
+function sessionMatchesModel(session: AgentSession, modelKey: string): boolean {
+  if (!modelKey) return true;
+  if (normalizeModelValue(session.primaryModel) === modelKey) return true;
+  return session.messages.some((message) => normalizeModelValue(message.model) === modelKey);
+}
+
 function buildWhere(q: UsageQuery): { clauses: string; params: string[] } {
   const parts: string[] = []; const params: string[] = [];
   if (q.agent && q.agent !== "all") {
     const a = normalizeLegacyAgentId(q.agent);
     if (a) { parts.push("agent_id=?"); params.push(a); } else { parts.push("1=0"); }
   }
-  if (q.model) { parts.push("LOWER(COALESCE(model,'')) LIKE ?"); params.push(`%${q.model.toLowerCase()}%`); }
+  const modelKey = normalizeModelFilter(q.model);
+  if (modelKey) { parts.push("LOWER(TRIM(COALESCE(model,''))) = ?"); params.push(modelKey); }
   if (q.provider) { parts.push("LOWER(COALESCE(provider,''))=?"); params.push(q.provider.toLowerCase()); }
   if (q.accounting) { parts.push("accounting=?"); params.push(q.accounting); }
   if (q.from) { parts.push("timestamp>=?"); params.push(q.from); }

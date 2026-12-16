@@ -7,8 +7,9 @@ import { SessionsView } from "./components/SessionsView";
 import { AgentsStatusModal } from "./components/AgentsStatusModal";
 import {
   getAllSessions,
-  getAnchorIso,
+  getModelOptions,
   getOverviewStats,
+  getProviderOptions,
   getSessionById,
   getSessions,
   isDemoEnv,
@@ -20,6 +21,8 @@ import {
   stopServer,
   subscribeLiveUpdates,
   deriveAgentsFromSessions,
+  normalizeModelFilter,
+  normalizeModelKey,
   type AccountingFilter,
   type AgentFilter,
   type AgentRegistryEntry,
@@ -56,7 +59,6 @@ export default function App() {
   const [modelFilter, setModelFilter] = useState("all");
   const [providerFilter, setProviderFilter] = useState("all");
   const [accountingFilter, setAccountingFilter] = useState<AccountingFilter>("all");
-  const [livePulse, setLivePulse] = useState(false);
   const [canShutdown, setCanShutdown] = useState(false);
   const [stoppingServer, setStoppingServer] = useState(false);
   const [serverStopped, setServerStopped] = useState(false);
@@ -113,8 +115,6 @@ export default function App() {
   useEffect(() => {
     if (isDemoEnv || demoMode) return;
     const unsub = subscribeLiveUpdates(() => {
-      setLivePulse(true);
-      window.setTimeout(() => setLivePulse(false), 2500);
       void loadSessions().then((r) => { setSessions(r.sessions); setDemoMode(r.isDemoMode); }).catch(() => undefined);
       void loadAgents().then(setAgents).catch(() => undefined);
     });
@@ -129,16 +129,40 @@ export default function App() {
     }
   }, [sessions, selectedSessionId]);
 
+  const modelOptions = useMemo(() => getModelOptions(sessions), [sessions]);
+  const providerOptions = useMemo(() => getProviderOptions(sessions), [sessions]);
+  const effectiveModelFilter = useMemo(() => {
+    const key = normalizeModelFilter(modelFilter);
+    if (!key) return "all";
+    return modelOptions.find((option) => normalizeModelKey(option) === key) ?? "all";
+  }, [modelFilter, modelOptions]);
+  const effectiveProviderFilter = useMemo(() => {
+    const provider = providerFilter.trim().toLowerCase();
+    if (!provider || provider === "all") return "all";
+    return providerOptions.find((option) => option.trim().toLowerCase() === provider) ?? "all";
+  }, [providerFilter, providerOptions]);
+
+  useEffect(() => {
+    if (effectiveModelFilter !== modelFilter) setModelFilter(effectiveModelFilter);
+  }, [effectiveModelFilter, modelFilter]);
+
+  useEffect(() => {
+    if (effectiveProviderFilter !== providerFilter) setProviderFilter(effectiveProviderFilter);
+  }, [effectiveProviderFilter, providerFilter]);
+
   const filteredSessions = useMemo(
-    () => getSessions({ agent: agentFilter, dateRange, model: modelFilter, provider: providerFilter, accounting: accountingFilter }, sessions),
-    [agentFilter, dateRange, sessions, modelFilter, providerFilter, accountingFilter],
+    () => getSessions({ agent: agentFilter, dateRange, model: effectiveModelFilter, provider: effectiveProviderFilter, accounting: accountingFilter }, sessions),
+    [agentFilter, dateRange, sessions, effectiveModelFilter, effectiveProviderFilter, accountingFilter],
   );
   const stats = useMemo(
-    () => getOverviewStats({ agent: agentFilter, dateRange, model: modelFilter, provider: providerFilter, accounting: accountingFilter }, sessions),
-    [agentFilter, dateRange, sessions, modelFilter, providerFilter, accountingFilter],
+    () => getOverviewStats({ agent: agentFilter, dateRange, model: effectiveModelFilter, provider: effectiveProviderFilter, accounting: accountingFilter }, sessions),
+    [agentFilter, dateRange, sessions, effectiveModelFilter, effectiveProviderFilter, accountingFilter],
   );
-  const anchorIso = useMemo(() => getAnchorIso(sessions), [sessions]);
   const topAgents = useMemo(() => agents.filter((a) => a.status === "active").map((a) => a.id), [agents]);
+  const detectedAgents = useMemo(
+    () => agents.filter((a) => a.status === "active" || a.status === "detected-no-usage").map((a) => a.id),
+    [agents],
+  );
   const activeAgentCount = useMemo(() => agents.filter((a) => a.status === "active").length, [agents]);
 
   const openSession = useCallback(
@@ -217,9 +241,9 @@ export default function App() {
         onRefresh={demoMode ? undefined : handleRefresh}
         refreshing={refreshing || loading}
         topAgents={topAgents.length ? topAgents : undefined}
+        detectedAgents={detectedAgents}
         activeAgentCount={activeAgentCount}
         onOpenAgents={() => setAgentsOpen(true)}
-        livePulse={livePulse}
         onStopServer={canShutdown ? handleStopServer : undefined}
         stoppingServer={stoppingServer}
       />
@@ -244,16 +268,14 @@ export default function App() {
         <Overview
           stats={stats}
           sessions={filteredSessions}
-          anchorIso={anchorIso}
-          onOpenSession={openSession}
-          agents={agents}
-          onOpenAgents={() => setAgentsOpen(true)}
-          modelFilter={modelFilter}
+          modelFilter={effectiveModelFilter}
           onModelFilterChange={setModelFilter}
-          providerFilter={providerFilter}
+          providerFilter={effectiveProviderFilter}
           onProviderFilterChange={setProviderFilter}
           accountingFilter={accountingFilter}
           onAccountingFilterChange={setAccountingFilter}
+          modelOptions={modelOptions}
+          providerOptions={providerOptions}
         />
       ) : (
         <SessionsView

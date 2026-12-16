@@ -108,10 +108,16 @@ function timingSafeStringEqual(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
+function normalizeModelFilterParam(value: string | null): string | undefined {
+  const trimmed = (value ?? "").trim();
+  if (!trimmed || trimmed.toLowerCase() === "all") return undefined;
+  return trimmed;
+}
+
 function filterParams(url: URL) {
   return {
     agent: url.searchParams.get("agent") ?? undefined,
-    model: url.searchParams.get("model") ?? undefined,
+    model: normalizeModelFilterParam(url.searchParams.get("model")),
     provider: url.searchParams.get("provider") ?? undefined,
     accounting: url.searchParams.get("accounting") ?? undefined,
     from: url.searchParams.get("from") ?? url.searchParams.get("fromDate") ?? undefined,
@@ -121,7 +127,7 @@ function filterParams(url: URL) {
   };
 }
 
-function computeOverviewFallback(sessions: AgentSession[]): OverviewStats {
+function computeOverviewFallback(sessions: AgentSession[], modelFilter?: string | undefined): OverviewStats {
   let total = 0; let cost = 0; let input = 0; let cacheRead = 0; let cacheWrite = 0; let output = 0; let reasoning = 0;
   const byDay = new Map<string, { tokens: number; sessions: number }>();
   const byModel = new Map<string, OverviewStats["byModel"][number]>();
@@ -131,8 +137,9 @@ function computeOverviewFallback(sessions: AgentSession[]): OverviewStats {
     cacheRead += s.totalTokens.cacheRead; cacheWrite += s.totalTokens.cacheWrite;
     const day = s.startedAt.slice(0, 10);
     const e = byDay.get(day) ?? { tokens: 0, sessions: 0 }; e.tokens += s.totalTokens.total; e.sessions += 1; byDay.set(day, e);
-    const key = `${s.agent}:${s.primaryModel}`;
-    const m = byModel.get(key) ?? { model: s.primaryModel, agent: s.agent, tokens: 0, costUsd: 0 };
+    const model = modelFilter?.trim() || s.primaryModel;
+    const key = `${s.agent}:${model.toLowerCase()}`;
+    const m = byModel.get(key) ?? { model, agent: s.agent, tokens: 0, costUsd: 0 };
     m.tokens += s.totalTokens.total; m.costUsd += s.estimatedCostUsd; byModel.set(key, m);
   }
   const denom = input + cacheRead + cacheWrite;
@@ -495,7 +502,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
             overview.totalSessions = indexDb.listSessions({ agent: f.agent, model: f.model, provider: f.provider, accounting: f.accounting, from: f.from, to: f.to }).length;
           }
         } else {
-          overview = computeOverviewFallback(getSessionsFromDb(url));
+          overview = computeOverviewFallback(getSessionsFromDb(url), f.model);
         }
         sendJson(res, 200, overview);
         return;

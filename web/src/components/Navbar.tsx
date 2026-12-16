@@ -32,9 +32,10 @@ interface NavbarProps {
   refreshing?: boolean;
   /** Top active/detected agents to show inline (max 5 pills). */
   topAgents?: string[] | undefined;
+  /** Locally detected agents (active or detected with unavailable usage) for the registry trigger. */
+  detectedAgents?: string[] | undefined;
   activeAgentCount?: number | undefined;
   onOpenAgents?: (() => void) | undefined;
-  livePulse?: boolean;
   /** Stop the background daemon (CLI mode only; hidden in dev/demo-env). */
   onStopServer?: (() => void) | undefined;
   stoppingServer?: boolean;
@@ -52,9 +53,9 @@ export function Navbar({
   onRefresh,
   refreshing = false,
   topAgents,
+  detectedAgents,
   activeAgentCount,
   onOpenAgents,
-  livePulse = false,
   onStopServer,
   stoppingServer = false,
 }: NavbarProps) {
@@ -120,11 +121,18 @@ export function Navbar({
     { value: "all", label: "All" },
     ...inlineAgents.map((agent) => ({ value: agent as AgentFilter, label: AGENT_SHORT_LABELS[agent] ?? agent })),
   ];
+  const detectedIds = (detectedAgents ?? []).filter(Boolean);
+  const shownDetectedAgents = detectedIds.slice(0, 2);
+  const detectedOverflow = Math.max(0, detectedIds.length - shownDetectedAgents.length);
+  const detectedNames = detectedIds.map((id) => AGENT_SHORT_LABELS[id] ?? id);
+  const detectedSummary = detectedNames.length > 0
+    ? `Detected: ${detectedNames.join(", ")}`
+    : "No local agents detected";
 
   return (
     <header className="sticky top-0 z-40 shrink-0 border-b border-line bg-canvas lg:h-[52px]">
       <div className="mx-auto flex h-[52px] w-full max-w-[1440px] items-center justify-between gap-3 px-4 sm:px-6">
-        <div className="flex h-full items-center gap-4">
+        <div className="flex h-full shrink-0 items-center gap-4">
           <button
             type="button"
             onClick={() => onViewChange("overview")}
@@ -160,7 +168,7 @@ export function Navbar({
 
         {/* Center segmented agent filter (desktop) */}
         <div
-          className="hidden items-center gap-0.5 rounded-lg border border-line bg-well p-0.5 lg:flex"
+          className="hidden min-w-0 items-center gap-0.5 rounded-lg border border-line bg-well p-0.5 lg:flex"
           role="group"
           aria-label="Filter by agent"
         >
@@ -172,7 +180,7 @@ export function Navbar({
                 type="button"
                 onClick={() => onAgentFilterChange(option.value)}
                 aria-pressed={active}
-                className={`flex items-center gap-1.5 rounded px-2.5 py-1 text-[12px] leading-4 transition-colors duration-150 ${
+                className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded px-2 py-1 text-[12px] leading-4 transition-colors duration-150 ${
                   active
                     ? "bg-hover font-medium text-primary-text"
                     : "text-secondary-text hover:bg-hover hover:text-primary-text"
@@ -187,16 +195,37 @@ export function Navbar({
             <button
               type="button"
               onClick={() => onOpenAgents()}
-              className="flex items-center gap-1.5 rounded px-2.5 py-1 text-[12px] leading-4 text-secondary-text transition-colors duration-150 hover:bg-hover hover:text-primary-text"
-              aria-label="Open agents registry"
+              className="flex min-w-0 items-center gap-2 rounded px-2 py-1 text-[12px] leading-4 text-secondary-text transition-colors duration-150 hover:bg-hover hover:text-primary-text"
+              aria-label={`Open agents registry — Agents (${activeAgentCount ?? 0}/53). ${detectedSummary}.`}
+              title={`${detectedSummary} · ${activeAgentCount ?? 0} active / 53 recognized`}
             >
-              <span>Agents ({activeAgentCount ?? 0}/53)</span>
+              <span className="sr-only">{detectedSummary}</span>
+              {detectedAgents !== undefined && (
+                <>
+                  <span className="flex min-w-0 items-center gap-1.5 overflow-hidden" aria-hidden="true">
+                    {shownDetectedAgents.map((id) => (
+                      <span key={id} className="inline-flex shrink-0 items-center gap-1 text-[11px] text-secondary-text">
+                        <AgentDot agent={id} />
+                        <span className="max-w-[64px] truncate">{AGENT_SHORT_LABELS[id] ?? id}</span>
+                      </span>
+                    ))}
+                    {detectedOverflow > 0 && (
+                      <span className="shrink-0 font-mono text-[11px] text-muted-text tabular-nums">+{detectedOverflow}</span>
+                    )}
+                    {detectedIds.length === 0 && (
+                      <span className="shrink-0 text-[11px] text-muted-text">None</span>
+                    )}
+                  </span>
+                  <span className="h-3 w-px shrink-0 bg-line" aria-hidden="true" />
+                </>
+              )}
+              <span className="shrink-0 whitespace-nowrap">Agents ({activeAgentCount ?? 0}/53)</span>
             </button>
           )}
         </div>
 
         {/* Right controls */}
-        <div className="flex items-center gap-2.5">
+        <div className="flex shrink-0 items-center gap-2 xl:gap-2.5">
           <div className="relative" ref={dateRef}>
             <button
               type="button"
@@ -263,10 +292,6 @@ export function Navbar({
             </>
           ) : (
             <>
-              <span className="hidden h-8 items-center gap-1.5 rounded-lg border border-line bg-well px-2.5 text-[12px] text-secondary-text sm:inline-flex">
-                <span className={`h-1.5 w-1.5 rounded-full bg-ok ${livePulse ? "animate-pulse" : ""}`} aria-hidden="true" />
-                <span>Local · Live</span>
-              </span>
               {onRefresh && (
                 <button
                   type="button"
@@ -290,7 +315,7 @@ export function Navbar({
       </div>
 
       {/* Mobile tab + agent row */}
-      <div className="flex items-center gap-1 overflow-x-auto border-t border-line bg-canvas px-4 py-1.5 md:hidden">
+      <div className="flex items-center gap-1 overflow-x-auto border-t border-line bg-canvas px-4 py-1.5 lg:hidden">
         {(["overview", "sessions"] as AppView[]).map((tab) => (
           <button
             key={tab}
@@ -320,6 +345,17 @@ export function Navbar({
             {option.label}
           </button>
         ))}
+        {onOpenAgents && (
+          <button
+            type="button"
+            onClick={() => onOpenAgents()}
+            className="ml-auto flex shrink-0 items-center gap-1.5 rounded px-2 py-1 text-[12px] text-secondary-text"
+            aria-label={`Open agents registry — Agents (${activeAgentCount ?? 0}/53). ${detectedSummary}.`}
+          >
+            <span className="sr-only">{detectedSummary}</span>
+            <span>Agents ({activeAgentCount ?? 0}/53)</span>
+          </button>
+        )}
       </div>
     </header>
   );

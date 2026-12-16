@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import type { AgentSession, NormalizedUsage } from "@tokenlens/shared";
 import { startServer, type StartedServer } from "./index.ts";
 
 function makeStaticDir(): { root: string; staticDir: string; home: string } {
@@ -130,6 +131,75 @@ describe("startServer production mode", () => {
       const shell = await fetch(`${base}/some/dashboard/route`);
       expect(shell.status).toBe(200);
       expect(await shell.text()).toContain("virtual-shell");
+    } finally {
+      await closeQuietly(handle);
+    }
+  }, 30_000);
+
+  it("filters /api/usage, /api/overview, and /api/sessions by exact model key", async () => {
+    const { home } = makeStaticDir();
+    let handle: StartedServer | undefined;
+    try {
+      handle = await startServer({ port: 0, dataDir: home, indexDbPath: ":memory:", pollMs: 0 });
+      expect(handle.indexDb).not.toBeNull();
+      const timestamp = "2026-01-01T10:00:00.000Z";
+      const usage = (id: string, model: string, total: number): NormalizedUsage => ({
+        id, agentId: "opencode", agentName: "OpenCode", sessionId: `s-${id}`, messageId: id,
+        provider: "deepseek", model, timestamp,
+        inputTokens: total, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, totalTokens: total,
+        cost: 0.001, costAccounting: "locally-estimated", accounting: "provider-reported", granularity: "message", sourcePath: "/tmp/test",
+      });
+      const session = (id: string, model: string): AgentSession => ({
+        id, agent: "opencode", title: id, projectPath: "/tmp",
+        startedAt: timestamp, updatedAt: timestamp, primaryModel: model,
+        totalTokens: { input: 1, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 1 },
+        estimatedCostUsd: 0.001, filesTouched: [], messages: [],
+      });
+      const exactModel = "tokenlens-exact-model";
+      handle.indexDb!.upsertUsage([
+        usage("exact", exactModel, 1000),
+        usage("prefixed", `opencode-go/${exactModel}`, 2000),
+        usage("sibling", `${exactModel}-lite`, 3000),
+      ]);
+      handle.indexDb!.upsertSessions([
+        session("s-exact", exactModel),
+        session("s-prefixed", `opencode-go/${exactModel}`),
+        session("s-sibling", `${exactModel}-lite`),
+      ]);
+      const base = handle.url;
+
+      const usageRes = await (await fetch(`${base}/api/usage?model=${exactModel}`)).json() as {
+        usage: NormalizedUsage[];
+        count: number;
+        total: number;
+      };
+      expect(usageRes.count).toBe(1);
+      expect(usageRes.total).toBe(1);
+      expect(usageRes.usage.map((r) => r.model)).toEqual([exactModel]);
+
+      const overviewRes = await (await fetch(`${base}/api/overview?model=${exactModel}`)).json() as {
+        totalTokens: number;
+        totalSessions: number;
+        byModel: Array<{ model: string; tokens: number }>;
+        dailyActivity: Array<{ date: string; tokens: number; sessions: number }>;
+      };
+      expect(overviewRes.totalTokens).toBe(1000);
+      expect(overviewRes.totalSessions).toBe(1);
+      expect(overviewRes.byModel).toHaveLength(1);
+      expect(overviewRes.byModel[0]).toMatchObject({ model: exactModel, tokens: 1000 });
+      expect(overviewRes.dailyActivity).toEqual([{ date: "2026-01-01", tokens: 1000, sessions: 1 }]);
+
+      const sessionsRes = await (await fetch(`${base}/api/sessions?model=${exactModel}`)).json() as {
+        sessions: AgentSession[];
+        count: number;
+      };
+      expect(sessionsRes.count).toBe(1);
+      expect(sessionsRes.sessions.map((s) => s.id)).toEqual(["s-exact"]);
+
+      const allUsageRes = await (await fetch(`${base}/api/usage?model=all`)).json() as { total: number };
+      expect(allUsageRes.total).toBeGreaterThanOrEqual(3);
+      const allSessionsRes = await (await fetch(`${base}/api/sessions?model=all`)).json() as { count: number };
+      expect(allSessionsRes.count).toBeGreaterThanOrEqual(3);
     } finally {
       await closeQuietly(handle);
     }

@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronRight } from "lucide-react";
+import { useMemo, useState } from "react";
 import {
   Bar,
   BarChart,
@@ -12,10 +11,10 @@ import {
 import type { AgentSession } from "@tokenlens/shared";
 import {
   AGENT_SHORT_LABELS,
+  getModelOptions,
+  getProviderOptions,
   getTimeSeriesBuckets,
-  hasContextSpike,
   inferProviderLabel,
-  type AgentRegistryEntry,
   type AccountingFilter,
   type GranularityFilter,
   type ComputedOverviewStats,
@@ -25,20 +24,11 @@ import {
   formatDateLabel,
   formatNumber,
   formatPercent,
-  formatRelativeTime,
   formatUsd,
-  projectLabel,
 } from "../lib/format";
-import { AgentDot, SpikeDot } from "./ui";
+import { AgentDot } from "./ui";
 
-type SortMode = "newest" | "tokens" | "cost";
 type ChartMode = "tokens" | "cost";
-
-const SORT_OPTIONS: Array<{ value: SortMode; label: string }> = [
-  { value: "newest", label: "Newest first" },
-  { value: "tokens", label: "Most tokens" },
-  { value: "cost", label: "Highest cost" },
-];
 
 const SERIES = [
   { key: "input", label: "Input", color: "#52525B" },
@@ -50,17 +40,15 @@ const SERIES = [
 interface OverviewProps {
   stats: ComputedOverviewStats;
   sessions: AgentSession[];
-  /** "Now" anchor for relative times (latest session update in the pool). */
-  anchorIso: string;
-  onOpenSession: (sessionId: string) => void;
-  agents?: AgentRegistryEntry[];
-  onOpenAgents?: () => void;
   modelFilter?: string;
   onModelFilterChange?: (v: string) => void;
   providerFilter?: string;
   onProviderFilterChange?: (v: string) => void;
   accountingFilter?: AccountingFilter;
   onAccountingFilterChange?: (v: AccountingFilter) => void;
+  /** Full-pool options so selecting one model/provider never shrinks the dropdowns. */
+  modelOptions?: string[];
+  providerOptions?: string[];
 }
 
 function KpiCard({
@@ -73,7 +61,7 @@ function KpiCard({
   sub: string;
 }) {
   return (
-    <div className="flex min-h-[104px] flex-col justify-between rounded-lg border border-line bg-card p-[18px]">
+    <div className="flex min-h-[96px] flex-col justify-between rounded-lg border border-line bg-card p-4">
       <span className="text-[11px] font-medium uppercase tracking-[0.06em] text-muted-text">{label}</span>
       <div className="mt-2 font-mono text-[24px] leading-8 tracking-[-0.02em] text-primary-text tabular-nums">
         {children}
@@ -137,38 +125,11 @@ function ModelTooltip({
   );
 }
 
-export function Overview({ stats, sessions, anchorIso, onOpenSession, agents, onOpenAgents, modelFilter = "all", onModelFilterChange, providerFilter = "all", onProviderFilterChange, accountingFilter = "all", onAccountingFilterChange }: OverviewProps) {
-  const [sortBy, setSortBy] = useState<SortMode>("newest");
-  const [sortOpen, setSortOpen] = useState(false);
+export function Overview({ stats, sessions, modelFilter = "all", onModelFilterChange, providerFilter = "all", onProviderFilterChange, accountingFilter = "all", onAccountingFilterChange, modelOptions, providerOptions }: OverviewProps) {
   const [chartMode, setChartMode] = useState<ChartMode>("tokens");
   const [hoverDay, setHoverDay] = useState<number | null>(null);
   const [granularity, setGranularity] = useState<GranularityFilter>("day");
   const [breakdownTab, setBreakdownTab] = useState<"model" | "agent" | "provider">("model");
-  const sortRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!sortOpen) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (sortRef.current && !sortRef.current.contains(e.target as Node)) setSortOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setSortOpen(false);
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [sortOpen]);
-
-  const sortedSessions = useMemo(() => {
-    const copy = [...sessions];
-    if (sortBy === "tokens") copy.sort((a, b) => b.totalTokens.total - a.totalTokens.total);
-    else if (sortBy === "cost") copy.sort((a, b) => b.estimatedCostUsd - a.estimatedCostUsd);
-    else copy.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    return copy;
-  }, [sessions, sortBy]);
 
   const maxDayTokens = useMemo(
     () => stats.dailyActivity.reduce((max, d) => Math.max(max, d.tokens), 0),
@@ -212,37 +173,46 @@ export function Overview({ stats, sessions, anchorIso, onOpenSession, agents, on
     }
     return [...groups.values()].sort((a, b) => (chartMode === "tokens" ? b.tokens - a.tokens : b.costUsd - a.costUsd));
   }, [breakdownTab, chartData, chartMode, sessions]);
-  const modelOptions = useMemo(() => [...new Set(sessions.map((s) => s.primaryModel).filter(Boolean))].sort(), [sessions]);
-  const providerOptions = useMemo(() => [...new Set(sessions.map((s) => s.provider ?? inferProviderLabel(s.primaryModel)).filter(Boolean))].sort() as string[], [sessions]);
-  const detectedNoUsage = useMemo(() => (agents ?? []).filter((a) => a.status === "detected-no-usage").slice(0, 6), [agents]);
-
-  const sortLabel = SORT_OPTIONS.find((o) => o.value === sortBy)?.label ?? "Newest first";
+  const resolvedModelOptions = useMemo(
+    () => modelOptions ?? getModelOptions(sessions),
+    [modelOptions, sessions],
+  );
+  const resolvedProviderOptions = useMemo(
+    () => providerOptions ?? getProviderOptions(sessions),
+    [providerOptions, sessions],
+  );
 
   return (
-    <main className="mx-auto w-full max-w-[1440px] space-y-4 px-4 py-6 sm:px-6">
+    <main className="mx-auto w-full max-w-[1440px] space-y-3 px-4 py-4 sm:px-6 sm:py-5">
       {/* Filter bar: Model / Provider / Accounting (Agent + Date Range live in Navbar) */}
       {(onModelFilterChange || onProviderFilterChange || onAccountingFilterChange) && (
-        <section className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-well px-3 py-2" aria-label="Overview filters">
-          <span className="text-[11px] font-medium uppercase tracking-[0.06em] text-muted-text">Model</span>
-          <select aria-label="Filter by model" value={modelFilter} onChange={(e) => onModelFilterChange?.(e.target.value)} className="h-8 rounded-lg border border-line bg-card px-2 text-[12px] text-primary-text">
-            <option value="all">All models</option>
-            {modelOptions.map((m) => <option key={m} value={m}>{m}</option>)}
-          </select>
-          <span className="text-[11px] font-medium uppercase tracking-[0.06em] text-muted-text">Provider</span>
-          <select aria-label="Filter by provider" value={providerFilter} onChange={(e) => onProviderFilterChange?.(e.target.value)} className="h-8 rounded-lg border border-line bg-card px-2 text-[12px] text-primary-text">
-            <option value="all">All providers</option>
-            {providerOptions.map((p) => <option key={p} value={p}>{p}</option>)}
-          </select>
-          <span className="text-[11px] font-medium uppercase tracking-[0.06em] text-muted-text">Accounting</span>
-          <select aria-label="Filter by accounting type" value={accountingFilter} onChange={(e) => onAccountingFilterChange?.(e.target.value as AccountingFilter)} className="h-8 rounded-lg border border-line bg-card px-2 text-[12px] text-primary-text">
-            <option value="all">All</option>
-            <option value="provider-reported">Provider-Reported</option>
-            <option value="locally-estimated">Estimated</option>
-          </select>
+        <section className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border border-line bg-well px-3 py-2" aria-label="Overview filters">
+          <label className="flex min-w-0 items-center gap-2">
+            <span className="text-[11px] font-medium uppercase tracking-[0.06em] text-muted-text">Model</span>
+            <select aria-label="Filter by model" value={modelFilter} onChange={(e) => onModelFilterChange?.(e.target.value)} className="h-8 min-w-0 max-w-[240px] rounded-lg border border-line bg-card px-2 text-[12px] text-primary-text outline-none transition-colors duration-150 focus:border-line-strong">
+              <option value="all">All models</option>
+              {resolvedModelOptions.map((m) => <option key={m} value={m}>{m}</option>)}
+            </select>
+          </label>
+          <label className="flex min-w-0 items-center gap-2">
+            <span className="text-[11px] font-medium uppercase tracking-[0.06em] text-muted-text">Provider</span>
+            <select aria-label="Filter by provider" value={providerFilter} onChange={(e) => onProviderFilterChange?.(e.target.value)} className="h-8 min-w-0 max-w-[180px] rounded-lg border border-line bg-card px-2 text-[12px] text-primary-text outline-none transition-colors duration-150 focus:border-line-strong">
+              <option value="all">All providers</option>
+              {resolvedProviderOptions.map((p) => <option key={p} value={p}>{p}</option>)}
+            </select>
+          </label>
+          <label className="flex min-w-0 items-center gap-2">
+            <span className="text-[11px] font-medium uppercase tracking-[0.06em] text-muted-text">Accounting</span>
+            <select aria-label="Filter by accounting type" value={accountingFilter} onChange={(e) => onAccountingFilterChange?.(e.target.value as AccountingFilter)} className="h-8 min-w-0 rounded-lg border border-line bg-card px-2 text-[12px] text-primary-text outline-none transition-colors duration-150 focus:border-line-strong">
+              <option value="all">All</option>
+              <option value="provider-reported">Provider-Reported</option>
+              <option value="locally-estimated">Estimated</option>
+            </select>
+          </label>
         </section>
       )}
       {/* KPI strip */}
-      <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4" aria-label="Key metrics">
+      <section className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4" aria-label="Key metrics">
         <KpiCard
           label="Total Tokens"
           sub={`${formatCompact(stats.inputTokens)} input · ${formatCompact(stats.outputTokens)} output · ${formatCompact(stats.reasoningTokens)} reasoning`}
@@ -272,9 +242,9 @@ export function Overview({ stats, sessions, anchorIso, onOpenSession, agents, on
       </section>
 
       {/* Analytics row */}
-      <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      <section className="grid grid-cols-1 gap-3 lg:grid-cols-2">
         {/* Heatmap */}
-        <div className="relative flex min-h-[300px] flex-col justify-between rounded-lg border border-line bg-card p-5">
+        <div className="relative flex min-h-[280px] flex-col justify-between rounded-lg border border-line bg-card p-4">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               <h2 className="text-[15px] font-medium text-primary-text">{granularity === "day" ? "Daily" : granularity === "week" ? "Weekly" : "Monthly"} Token Activity</h2>
@@ -348,7 +318,7 @@ export function Overview({ stats, sessions, anchorIso, onOpenSession, agents, on
         </div>
 
         {/* Usage by model (Recharts) */}
-        <div className="relative flex min-h-[300px] flex-col justify-between rounded-lg border border-line bg-card p-5">
+        <div className="relative flex min-h-[280px] flex-col justify-between rounded-lg border border-line bg-card p-4">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               <h2 className="text-[15px] font-medium text-primary-text">Usage by {breakdownTab === "model" ? "Model" : breakdownTab === "agent" ? "Agent" : "Provider"}</h2>
@@ -452,7 +422,7 @@ export function Overview({ stats, sessions, anchorIso, onOpenSession, agents, on
             </div>
           ) : (
             <div className="my-auto py-10 text-center text-[13px] text-muted-text">
-              No sessions in this range for the selected agent.
+              No usage matches the current filters.
             </div>
           )}
 
@@ -464,170 +434,6 @@ export function Overview({ stats, sessions, anchorIso, onOpenSession, agents, on
               </span>
             ))}
           </div>
-        </div>
-      </section>
-
-      {/* Detected agents strip */}
-      <section className="rounded-lg border border-line bg-card p-5" aria-label="Detected agents">
-        <div className="flex items-center justify-between gap-3">
-          <h2 className="text-[15px] font-medium text-primary-text">Detected Agents</h2>
-          {onOpenAgents && (
-            <button type="button" onClick={() => onOpenAgents()} className="rounded-lg border border-line bg-well px-2.5 py-1 text-[12px] text-secondary-text transition-colors duration-150 hover:bg-hover hover:text-primary-text">
-              View all 53 agents
-            </button>
-          )}
-        </div>
-        <div className="mt-3 flex flex-wrap gap-2">
-          {stats.byAgentBreakdown.slice(0, 5).map((a) => (
-            <span key={a.agent} className="inline-flex items-center gap-1.5 rounded-md border border-line bg-well px-2 py-1 text-[12px] text-primary-text">
-              <AgentDot agent={a.agent} />
-              <span>{AGENT_SHORT_LABELS[a.agent] ?? a.name}</span>
-              <span className="font-mono text-[11px] text-muted-text tabular-nums">{formatCompact(a.tokens)} tok</span>
-            </span>
-          ))}
-          {detectedNoUsage.map((a) => (
-            <span key={a.id} title={a.reason ?? "Installed locally; usage unavailable"} className="inline-flex items-center gap-1.5 rounded-md border border-line bg-well px-2 py-1 text-[12px] text-secondary-text">
-              <AgentDot agent={a.id} />
-              <span>{a.name}</span>
-              <span className="text-[11px] text-muted-text">usage unavailable</span>
-            </span>
-          ))}
-          {stats.byAgentBreakdown.length === 0 && detectedNoUsage.length === 0 && (
-            <span className="text-[12px] text-muted-text">No agents detected yet. Run a coding agent locally, then refresh.</span>
-          )}
-        </div>
-      </section>
-
-      {/* Recent sessions table */}
-      <section className="overflow-hidden rounded-lg border border-line bg-card" aria-label="Recent sessions">
-        <div className="flex items-center justify-between gap-3 border-b border-line px-5 py-3.5">
-          <div className="flex items-center gap-2.5">
-            <h2 className="text-[15px] font-medium text-primary-text">Recent Sessions</h2>
-            <span className="rounded border border-line bg-well px-1.5 py-0.5 font-mono text-[11px] leading-4 text-secondary-text tabular-nums">
-              {sortedSessions.length}
-            </span>
-          </div>
-          <div className="relative" ref={sortRef}>
-            <button
-              type="button"
-              onClick={() => setSortOpen((v) => !v)}
-              aria-haspopup="menu"
-              aria-expanded={sortOpen}
-              className="flex h-7 items-center gap-1.5 rounded-lg border border-line bg-well px-2.5 text-[12px] text-secondary-text transition-colors duration-150 hover:bg-hover hover:text-primary-text"
-            >
-              <span>{sortLabel}</span>
-              <ChevronDown size={14} strokeWidth={1.5} className="text-muted-text" />
-            </button>
-            {sortOpen && (
-              <div
-                role="menu"
-                className="absolute right-0 top-[calc(100%+8px)] z-50 w-44 rounded-lg border border-line-strong bg-card p-1 shadow-[0_16px_40px_rgba(0,0,0,0.6)]"
-              >
-                {SORT_OPTIONS.map((option) => {
-                  const active = sortBy === option.value;
-                  return (
-                    <button
-                      key={option.value}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={active}
-                      onClick={() => {
-                        setSortBy(option.value);
-                        setSortOpen(false);
-                      }}
-                      className={`flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left text-[13px] transition-colors duration-150 ${
-                        active ? "bg-hover text-primary-text" : "text-secondary-text hover:bg-hover hover:text-primary-text"
-                      }`}
-                    >
-                      <span>{option.label}</span>
-                      {active && <Check size={14} strokeWidth={1.5} className="text-ok" />}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </div>
-
-        <div className="scroll-thin overflow-x-auto">
-          <table className="w-full border-collapse text-left">
-            <thead>
-              <tr className="border-b border-line bg-well">
-                {["Agent", "Session", "Project", "Model"].map((h) => (
-                  <th key={h} className="py-2.5 pl-3 pr-3 text-left text-[11px] font-medium uppercase tracking-[0.06em] text-muted-text first:pl-5">
-                    {h}
-                  </th>
-                ))}
-                <th className="py-2.5 pl-3 pr-3 text-right text-[11px] font-medium uppercase tracking-[0.06em] text-muted-text">Tokens</th>
-                <th className="py-2.5 pl-3 pr-3 text-right text-[11px] font-medium uppercase tracking-[0.06em] text-muted-text">Est. Cost</th>
-                <th className="py-2.5 pl-3 pr-5 text-right text-[11px] font-medium uppercase tracking-[0.06em] text-muted-text">Updated</th>
-                <th className="w-10 pr-2" aria-hidden="true" />
-              </tr>
-            </thead>
-            <tbody>
-              {sortedSessions.map((session) => {
-                const spike = hasContextSpike(session);
-                return (
-                  <tr
-                    key={session.id}
-                    onClick={() => onOpenSession(session.id)}
-                    className="group h-12 cursor-pointer border-b border-line/60 transition-colors duration-150 last:border-b-0 hover:bg-hover"
-                    tabIndex={0}
-                    role="button"
-                    aria-label={`Open session: ${session.title}`}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        onOpenSession(session.id);
-                      }
-                    }}
-                  >
-                    <td className="py-2.5 pl-5 pr-3">
-                      <span className="inline-flex items-center gap-1.5 rounded-md border border-line bg-well px-2 py-0.5 text-[12px] leading-4 text-secondary-text">
-                        <AgentDot agent={session.agent} />
-                        {AGENT_SHORT_LABELS[session.agent]}
-                      </span>
-                    </td>
-                    <td className="max-w-[340px] py-2.5 pl-3 pr-3">
-                      <span className="flex min-w-0 items-center gap-2">
-                        {spike && <SpikeDot title="Context spike in this session" />}
-                        <span className="truncate text-[13px] leading-5 text-primary-text">{session.title}</span>
-                      </span>
-                    </td>
-                    <td className="py-2.5 pl-3 pr-3 font-mono text-[12px] leading-4 text-secondary-text" title={session.projectPath}>
-                      {projectLabel(session.projectPath)}
-                    </td>
-                    <td className="py-2.5 pl-3 pr-3 font-mono text-[12px] leading-4 text-muted-text">
-                      {session.primaryModel}
-                    </td>
-                    <td className="py-2.5 pl-3 pr-3 text-right font-mono text-[12px] leading-4 text-primary-text tabular-nums">
-                      {formatNumber(session.totalTokens.total)}
-                    </td>
-                    <td className="py-2.5 pl-3 pr-3 text-right font-mono text-[12px] leading-4 text-primary-text tabular-nums">
-                      {formatUsd(session.estimatedCostUsd)}
-                    </td>
-                    <td className="py-2.5 pl-3 pr-2 text-right font-mono text-[11px] leading-4 text-muted-text tabular-nums">
-                      {formatRelativeTime(session.updatedAt, anchorIso)}
-                    </td>
-                    <td className="py-2.5 pr-3 pl-1 text-right">
-                      <ChevronRight
-                        size={16}
-                        strokeWidth={1.5}
-                        className="ml-auto text-muted-text opacity-0 transition-opacity duration-150 group-hover:opacity-100"
-                      />
-                    </td>
-                  </tr>
-                );
-              })}
-              {sortedSessions.length === 0 && (
-                <tr>
-                  <td colSpan={8} className="px-5 py-10 text-center text-[13px] text-muted-text">
-                    No sessions match the current agent and date filters.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
         </div>
       </section>
     </main>
