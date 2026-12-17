@@ -14,7 +14,17 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         node: ["22"]
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${GITHUB_WORKSPACE}"
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          BRANCH="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF:-}" == refs/pull/*/merge || "${BRANCH}" == */merge ]]; then
+            BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          fi
+          git clone --depth 1 --branch "${BRANCH}" "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" .
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
