@@ -1,10 +1,18 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 
+const rootPackage = JSON.parse(
+  readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'),
+) as { version?: string };
+
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  define: {
+    __TOKENLENS_VERSION__: JSON.stringify(rootPackage.version ?? '0.1.0'),
+  },
   build: {
     // Local read-only demo bundles Recharts + the full mock dataset in one
     // initial chunk; the 500kB default warning is expected here.

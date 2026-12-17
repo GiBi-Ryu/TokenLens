@@ -265,7 +265,7 @@ export function CommandPalette({ sessions, onClose, onOpenSession }: CommandPale
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/65 px-4 pt-[72px] backdrop-blur-[4px] sm:pt-[128px]"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-[var(--tl-overlay)] px-4 pt-[72px] backdrop-blur-[4px] sm:pt-[128px]"
       role="dialog"
       aria-modal="true"
       aria-label="Global Command Palette"
@@ -273,7 +273,7 @@ export function CommandPalette({ sessions, onClose, onOpenSession }: CommandPale
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="flex max-h-[min(560px,calc(100vh-120px))] w-full max-w-[640px] flex-col overflow-hidden rounded-[10px] border border-line-strong bg-card shadow-[0_24px_64px_rgba(0,0,0,0.75)]">
+      <div className="flex max-h-[min(560px,calc(100vh-120px))] w-full max-w-[640px] flex-col overflow-hidden rounded-[10px] border border-line-strong bg-card shadow-[var(--tl-shadow-popover)]">
         <div className="flex h-[52px] shrink-0 items-center gap-3 border-b border-line px-4">
           <Search size={18} strokeWidth={1.5} className="shrink-0 text-muted-text" />
           <input
@@ -359,7 +359,7 @@ export function CommandPalette({ sessions, onClose, onOpenSession }: CommandPale
                         }}
                         onClick={() => activate(item)}
                         className={`flex h-12 w-full items-center justify-between gap-3 px-4 text-left transition-colors duration-150 ${
-                          active ? "bg-hover" : "hover:bg-hover/60"
+                          active ? "bg-hover" : "hover:bg-hover"
                         }`}
                       >
                         <span className="flex min-w-0 items-center gap-2.5">
@@ -386,7 +386,7 @@ export function CommandPalette({ sessions, onClose, onOpenSession }: CommandPale
                             >
                               <span
                                 className="h-1 w-1 rounded-full"
-                                style={{ backgroundColor: item.status === "error" ? "#F43F5E" : "#10B981" }}
+                                style={{ backgroundColor: item.status === "error" ? "var(--tl-err)" : "var(--tl-accent)" }}
                               />
                               {item.status === "error" ? "error" : "ok"}
                             </span>

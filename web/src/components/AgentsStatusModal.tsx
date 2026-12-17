@@ -28,8 +28,8 @@ export function AgentsStatusModal({ agents, onClose, onSelectAgent }: Props) {
   const visible = grouped.get(group) ?? [];
   const activeCount = grouped.get("active")?.length ?? 0;
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 py-10" role="dialog" aria-modal="true" aria-label="Agents registry" onClick={onClose}>
-      <div className="flex flex-col max-h-[82vh] overflow-hidden w-full max-w-[760px] rounded-lg border border-line-strong bg-card shadow-[0_16px_40px_rgba(0,0,0,0.6)]" onClick={(e) => e.stopPropagation()}>
+    <div className="fixed inset-0 z-50 flex items-start justify-center bg-[var(--tl-overlay)] px-4 py-10" role="dialog" aria-modal="true" aria-label="Agents registry" onClick={onClose}>
+      <div className="flex flex-col max-h-[82vh] overflow-hidden w-full max-w-[760px] rounded-lg border border-line-strong bg-card shadow-[var(--tl-shadow-popover)]" onClick={(e) => e.stopPropagation()}>
         <div className="flex shrink-0 items-center justify-between border-b border-line px-4 py-3">
           <div>
             <h2 className="text-[15px] font-medium text-primary-text">Agents registry</h2>

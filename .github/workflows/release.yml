@@ -11,94 +11,153 @@ permissions:
 
 jobs:
   build:
-    name: build + smoke test (${{ matrix.os }})
+    name: build + smoke (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          - target: windows-x64
+            os: windows-latest
             exe: tokenlens-win-x64.exe
-          - os: macos-latest
+            artifact: tokenlens-win-x64
+          - target: macos-arm64
+            os: macos-latest
             exe: tokenlens-macos-arm64
-          - os: ubuntu-latest
+            artifact: tokenlens-macos-arm64
+          - target: macos-x64
+            os: macos-15-intel
+            exe: tokenlens-macos-x64
+            artifact: tokenlens-macos-x64
+          - target: linux-x64
+            os: ubuntu-24.04
             exe: tokenlens-linux-x64
+            artifact: tokenlens-linux-x64
+            linux_arch: x64
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            exe: tokenlens-linux-arm64
+            artifact: tokenlens-linux-arm64
+            linux_arch: arm64
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: "26"
           cache: npm
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
-      - run: npm run build
-      - run: npm run build:exe
 
-      - name: Smoke test the compiled executable
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      - name: Build web + CLI
+        run: npm run build
+
+      - name: Build standalone SEA executable
+        run: npm run build:exe
+
+      - name: Smoke test compiled executable
         shell: bash
-        env:
-          EXE: dist/executables/${{ matrix.exe }}
-          PORT: "4185"
+        run: node scripts/smoke-test.mjs --exe "dist/executables/${{ matrix.exe }}"
+
+      - name: Package Windows executable
+        if: startsWith(matrix.target, 'windows-')
+        shell: bash
+        run: |
+          node scripts/package-windows.mjs \
+            --arch x64 \
+            --bin "dist/executables/${{ matrix.exe }}" \
+            --out-dir release
+
+      - name: Package Linux release bundle
+        if: startsWith(matrix.target, 'linux-')
+        shell: bash
+        run: |
+          node scripts/package-linux.mjs \
+            --arch "${{ matrix.linux_arch }}" \
+            --bin "dist/executables/${{ matrix.exe }}" \
+            --out-dir release
+
+      - name: Upload standalone binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.artifact }}
+          path: dist/executables/${{ matrix.exe }}
+          if-no-files-found: error
+
+      - name: Upload Linux release bundle
+        if: startsWith(matrix.target, 'linux-')
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.artifact }}
+          path: release/tokenlens-linux-${{ matrix.linux_arch }}.tar.gz
+          if-no-files-found: error
+
+  macos-universal:
+    name: assemble TokenLens.app (universal arm64 + x86_64)
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Download Apple Silicon binary
+        uses: actions/download-artifact@v4
+        with:
+          name: bin-tokenlens-macos-arm64
+          path: artifacts/arm64
+
+      - name: Download Intel binary
+        uses: actions/download-artifact@v4
+        with:
+          name: bin-tokenlens-macos-x64
+          path: artifacts/x64
+
+      - name: Assemble, ad-hoc sign, and zip TokenLens.app
+        shell: bash
         run: |
           set -euo pipefail
-          export TOKENLENS_STATE_DIR="$(mktemp -d)"
-          URL="http://127.0.0.1:${PORT}"
-          chmod +x "$EXE" 2>/dev/null || true
+          chmod +x artifacts/arm64/tokenlens-macos-arm64 artifacts/x64/tokenlens-macos-x64
+          node scripts/package-macos-app.mjs \
+            --arm64 artifacts/arm64/tokenlens-macos-arm64 \
+            --x64 artifacts/x64/tokenlens-macos-x64 \
+            --out-dir release \
+            --app-name TokenLens.app \
+            --zip-name TokenLens-macos-universal.zip
 
-          cleanup() { "./${EXE}" stop >/dev/null 2>&1 || true; }
-          trap cleanup EXIT
+      - name: Verify universal bundle and smoke test packaged binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          plutil -lint release/TokenLens.app/Contents/Info.plist
+          codesign --verify --deep --strict release/TokenLens.app
+          bash -n release/TokenLens.app/Contents/MacOS/TokenLens
+          bash -n release/TokenLens.app/Contents/Resources/launch-tokenlens.command
+          test -x release/TokenLens.app/Contents/Resources/bin/tokenlens-macos-arm64
+          test -x release/TokenLens.app/Contents/Resources/bin/tokenlens-macos-x64
+          TOKENLENS_APP_DIRECT=1 release/TokenLens.app/Contents/MacOS/TokenLens --version
+          node scripts/smoke-test.mjs --exe release/TokenLens.app/Contents/Resources/bin/tokenlens-macos-arm64
+          unzip -l release/TokenLens-macos-universal.zip
 
-          echo "== --version / --help =="
-          "./${EXE}" --version
-          "./${EXE}" --help
-
-          echo "== start (first) =="
-          "./${EXE}" start --demo --no-open --port "$PORT"
-
-          echo "== wait for the dashboard =="
-          for _ in $(seq 1 100); do
-            if curl -fsS "${URL}/api/health" -o health.json 2>/dev/null; then break; fi
-            sleep 0.2
-          done
-          curl -fsS "${URL}/" -o index.html
-          curl -fsS "${URL}/api/health" -o health.json
-          node -e 'const h = require("./health.json"); if (h.mode !== "demo" || h.canShutdown !== true) { console.error("unexpected health", h); process.exit(1); } console.log("health ok:", h.mode, "canShutdown=" + h.canShutdown);'
-          grep -qi "<html" index.html
-
-          pid_of() { "./${EXE}" status --json | node -e 'let s = "";process.stdin.on("data", (d) => s += d).on("end", () => console.log(JSON.parse(s).state.pid));'; }
-          PID1="$(pid_of)"
-
-          echo "== start (second): single instance =="
-          "./${EXE}" start --demo --no-open --port "$PORT"
-          PID2="$(pid_of)"
-          if [ "$PID1" != "$PID2" ]; then
-            echo "single-instance check failed: ${PID1} != ${PID2}" >&2
-            exit 1
-          fi
-          echo "single instance confirmed (PID ${PID1})"
-
-          echo "== stop =="
-          "./${EXE}" stop
-          for _ in $(seq 1 50); do
-            if ! curl -fsS "${URL}/api/health" >/dev/null 2>&1; then break; fi
-            sleep 0.2
-          done
-          if curl -fsS "${URL}/api/health" >/dev/null 2>&1; then
-            echo "daemon still answering after stop" >&2
-            exit 1
-          fi
-          echo "stopped cleanly"
-
-      - uses: actions/upload-artifact@v4
+      - name: Upload TokenLens.app zip
+        uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.exe }}
-          path: dist/executables/${{ matrix.exe }}
+          name: bundle-macos-universal
+          path: release/TokenLens-macos-universal.zip
           if-no-files-found: error
 
   release:
     name: publish GitHub release
-    needs: build
+    needs: [build, macos-universal]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
@@ -109,16 +168,20 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Add launchers and checksums
+      - name: Add launchers and unified SHA256SUMS.txt
+        shell: bash
         run: |
           set -euo pipefail
           cp launchers/tokenlens.sh launchers/install.sh release-assets/
           chmod +x release-assets/tokenlens.sh release-assets/install.sh
           cd release-assets
-          sha256sum * > SHA256SUMS.txt
+          find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' \
+            | sort \
+            | xargs sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - uses: softprops/action-gh-release@v2
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
         with:
           files: release-assets/*
           generate_release_notes: true

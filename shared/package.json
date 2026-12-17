@@ -12,6 +12,18 @@
       "types": "./agents.ts",
       "default": "./agents.ts"
     },
+    "./pricing": {
+      "types": "./pricing.ts",
+      "default": "./pricing.ts"
+    },
+    "./settings": {
+      "types": "./settings.ts",
+      "default": "./settings.ts"
+    },
+    "./export": {
+      "types": "./export.ts",
+      "default": "./export.ts"
+    },
     "./types": {
       "types": "./types.ts",
       "default": "./types.ts"

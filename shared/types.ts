@@ -37,6 +37,8 @@ export interface DetectionResult {
   status: AgentDetectionStatus;
   capability: AgentCapabilityTier;
   detectedPaths: string[];
+  /** True when the user has disabled tracking for this agent in local settings. */
+  disabled?: boolean | undefined;
   versionHint?: string | undefined;
   reason?: string | undefined;
 }

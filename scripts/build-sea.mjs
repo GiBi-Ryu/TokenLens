@@ -90,6 +90,7 @@ export function collectWebAssets(dir = webDir, base = dir, into = {}) {
 export function executableName(platform = process.platform, arch = process.arch) {
   const names = {
     "win32-x64": "tokenlens-win-x64.exe",
+    "win32-arm64": "tokenlens-win-arm64.exe",
     "darwin-arm64": "tokenlens-macos-arm64",
     "darwin-x64": "tokenlens-macos-x64",
     "linux-x64": "tokenlens-linux-x64",

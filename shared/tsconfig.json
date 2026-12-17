@@ -12,6 +12,9 @@
   },
   "include": [
     "types.ts",
-    "agents.ts"
+    "agents.ts",
+    "pricing.ts",
+    "settings.ts",
+    "export.ts"
   ]
 }

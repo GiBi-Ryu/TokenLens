@@ -1,10 +1,50 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en" data-theme="dark" data-accent="emerald" data-density="compact">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="dark light" />
     <title>TokenLens — Local coding-agent session and token visualizer</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%2310B981' stroke-width='1.25'%3E%3Ccircle cx='8' cy='8' r='6.5'/%3E%3Ccircle cx='8' cy='8' r='2.5'/%3E%3Cpath d='M8 1.5V4M8 12v2.5M1.5 8H4M12 8h2.5' stroke-linecap='round'/%3E%3C/svg%3E"
+    />
+    <script>
+      // No-FOUC theme bootstrap: resolve saved appearance before first paint.
+      (function () {
+        var prefs = { theme: "dark", accent: "emerald", density: "compact" };
+        try {
+          var raw = window.localStorage.getItem("tokenlens:preferences");
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === "object") {
+              if (parsed.theme === "dark" || parsed.theme === "light" || parsed.theme === "system") {
+                prefs.theme = parsed.theme;
+              }
+              if (parsed.accent === "emerald" || parsed.accent === "blue" || parsed.accent === "violet" || parsed.accent === "amber" || parsed.accent === "rose") {
+                prefs.accent = parsed.accent;
+              }
+              if (parsed.density === "compact" || parsed.density === "comfortable") {
+                prefs.density = parsed.density;
+              }
+            }
+          }
+        } catch (e) {}
+        var resolved = prefs.theme;
+        if (resolved === "system") {
+          try {
+            resolved = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+          } catch (e) {
+            resolved = "dark";
+          }
+        }
+        var root = document.documentElement;
+        root.setAttribute("data-theme", resolved);
+        root.setAttribute("data-accent", prefs.accent);
+        root.setAttribute("data-density", prefs.density);
+      })();
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -12,7 +52,7 @@
       rel="stylesheet"
     />
   </head>
-  <body style="background: #09090b">
+  <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

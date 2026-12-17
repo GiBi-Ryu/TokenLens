@@ -1,5 +1,5 @@
 import type { AgentId, AgentSession, DetectionResult, NormalizedUsage } from "@tokenlens/shared";
-import { SUPPORTED_AGENTS, getAgentSpec } from "@tokenlens/shared";
+import { SUPPORTED_AGENTS, getAgentSpec, normalizeLegacyAgentId } from "@tokenlens/shared";
 import { isExistingDir, isExistingFile } from "./shared.ts";
 import { discoverClaudeDirs, listClaudeSessions, claudeAdapter, type ClaudeListOptions } from "./claude.ts";
 import { discoverCodexDirs, listCodexSessions, codexCliAdapter, codexDesktopAdapter, type CodexListOptions } from "./codex.ts";
@@ -36,6 +36,7 @@ export interface SourceStatus {
   found: boolean;
   path: string | null;
   sessionCount: number;
+  disabled?: boolean | undefined;
 }
 
 export interface LoadAllSessionsOptions {
@@ -141,11 +142,22 @@ export interface ScanAllResult {
   sources: SourceStatus[];
 }
 
+export interface ScanAllOptions {
+  /** Canonical agent ids excluded from scanning (read-only detection still runs). */
+  disabledAgents?: readonly string[] | undefined;
+}
+
 export async function scanAllAdapters(
   ctx: DiscoveryContext = createDiscoveryContext(),
   previousCursors: Record<string, ScanCursor> = {},
+  options: ScanAllOptions = {},
 ): Promise<ScanAllResult> {
   const adapters = ensureAdapters();
+  const disabledAgents = new Set<string>();
+  for (const raw of options.disabledAgents ?? []) {
+    const normalized = normalizeLegacyAgentId(raw) ?? raw.trim();
+    if (normalized) disabledAgents.add(normalized);
+  }
   const detections: DetectionResult[] = [];
   const allUsage: NormalizedUsage[] = [];
   const allSessions: AgentSession[] = [];
@@ -158,6 +170,13 @@ export async function scanAllAdapters(
       const spec = getAgentSpec(adapter.id);
       detection = { agentId: adapter.id, installed: false, status: "not-installed", capability: adapter.capability, detectedPaths: [], reason: `Detection failed: ${e instanceof Error ? e.message : String(e)}` };
       void spec;
+    }
+    // Disabled agents are still detected (so the registry can show their
+    // read-only source status) but never scanned; their existing index rows
+    // and source files are left completely untouched.
+    if (disabledAgents.has(adapter.id)) {
+      detections.push({ ...detection, disabled: true });
+      continue;
     }
     let result: AdapterScanResult = { usageRecords: [], sessions: [], cursors: {}, warnings: [] };
     try { result = await adapter.scan(ctx, previousCursors); } catch (e) { warnings.push(`${adapter.id}: ${e instanceof Error ? e.message : String(e)}`); }
@@ -177,12 +196,30 @@ export async function scanAllAdapters(
   const usageRecords = deduplicateUsage(allUsage.map((u) => ({ ...u, sourcePath: u.sourcePath ? canonicalPathKey(u.sourcePath) === u.sourcePath ? u.sourcePath : u.sourcePath : u.sourcePath })));
   const sessions = deduplicateSessions(allSessions);
   // Backfill usage sourcePath canonical-ish already; keep original readable path in records (IndexDb stores as-is)
-  const sources: SourceStatus[] = detections.map((d) => ({
-    agent: d.agentId, found: d.installed || d.detectedPaths.length > 0 || sessions.some((s) => s.agent === d.agentId),
-    path: d.detectedPaths[0] ?? null,
-    sessionCount: sessions.filter((s) => s.agent === d.agentId).length,
-  }));
-  return { detections, usageRecords, sessions, cursors, warnings, sources };
+  const disabledSources: SourceStatus[] = detections
+    .filter((d) => d.disabled)
+    .map((d) => ({
+      agent: d.agentId,
+      found: d.installed || d.detectedPaths.length > 0,
+      path: d.detectedPaths[0] ?? null,
+      sessionCount: 0,
+      disabled: true,
+    }));
+  const activeSources: SourceStatus[] = detections
+    .filter((d) => !d.disabled)
+    .map((d) => ({
+      agent: d.agentId,
+      found: d.installed || d.detectedPaths.length > 0 || sessions.some((s) => s.agent === d.agentId),
+      path: d.detectedPaths[0] ?? null,
+      sessionCount: sessions.filter((s) => s.agent === d.agentId).length,
+    }));
+  // Preserve registry order.
+  const sourceByAgent = new Map<string, SourceStatus>();
+  for (const source of [...disabledSources, ...activeSources]) sourceByAgent.set(source.agent, source);
+  const orderedSources = detections
+    .map((d) => sourceByAgent.get(d.agentId))
+    .filter((s): s is SourceStatus => Boolean(s));
+  return { detections, usageRecords, sessions, cursors, warnings, sources: orderedSources };
 }
 export const loadAllSessionsAsync = scanAllAdapters;
 export const scanAll = scanAllAdapters;

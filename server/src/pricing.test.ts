@@ -1,5 +1,11 @@
-import { describe, expect, it } from "vitest";
-import { estimateCostUsd, findModelPricing } from "./pricing.ts";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  clearPricingOverrides,
+  estimateCostUsd,
+  findModelPricing,
+  MODEL_PRICING_TABLE,
+  setPricingOverrides,
+} from "./pricing.ts";
 
 const TOKENS = {
   input: 1_000_000,
@@ -98,5 +104,101 @@ describe("estimateCostUsd", () => {
     expect(estimateCostUsd("gpt-5", undefined)).toBe(0);
     expect(estimateCostUsd("gpt-5", null)).toBe(0);
     expect(estimateCostUsd("gpt-5", {})).toBe(0);
+  });
+});
+
+describe("GPT-6 pricing", () => {
+  const GPT6_CASES: ReadonlyArray<{
+    model: string;
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+  }> = [
+    { model: "gpt-6.3-astra", input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10 },
+    { model: "gpt-6.2-astra", input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10 },
+    { model: "gpt-6-astra", input: 10, output: 50, cacheRead: 1, cacheWrite: 10 },
+    { model: "gpt-6.2-sol", input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
+    { model: "gpt-6.1-sol", input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
+    { model: "gpt-6-sol", input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2 },
+    { model: "gpt-6.1-terra", input: 1, output: 5, cacheRead: 0.05, cacheWrite: 1.25 },
+    { model: "gpt-6-luna", input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
+  ];
+
+  afterEach(() => {
+    clearPricingOverrides();
+  });
+
+  it("lists all GPT-6 models first in the OpenAI section", () => {
+    const openaiModels = MODEL_PRICING_TABLE
+      .filter((rule) => rule.provider === "openai")
+      .map((rule) => rule.model);
+    expect(openaiModels.slice(0, GPT6_CASES.length)).toEqual(GPT6_CASES.map((c) => c.model));
+  });
+
+  it("prices GPT-6 models and resolves prefixed, codex, and dated variants", () => {
+    for (const expected of GPT6_CASES) {
+      expect(findModelPricing(expected.model)).toMatchObject({
+        ...expected,
+        category: "closed",
+        provider: "openai",
+        isFallback: false,
+      });
+    }
+
+    const variants: ReadonlyArray<[string, string]> = [
+      ["openai/gpt-6.3-astra", "gpt-6.3-astra"],
+      ["openai/gpt-6.2-sol", "gpt-6.2-sol"],
+      ["gpt-6.2-sol-2026-11-17", "gpt-6.2-sol"],
+      ["gpt-6-luna", "gpt-6-luna"],
+      ["codex/gpt-6.1-terra-2026-10-01", "gpt-6.1-terra"],
+      ["OpenAI/GPT-6.2-Astra", "gpt-6.2-astra"],
+      ["gpt-6-astra-2026-11-17", "gpt-6-astra"],
+    ];
+    for (const [variant, canonical] of variants) {
+      const expected = GPT6_CASES.find((c) => c.model === canonical)!;
+      expect(findModelPricing(variant)).toMatchObject({
+        ...expected,
+        model: canonical,
+        category: "closed",
+        provider: "openai",
+        isFallback: false,
+      });
+    }
+  });
+
+  it("applies custom GPT-6 overrides (including prefixed/dated ids) and resets cleanly", () => {
+    setPricingOverrides({
+      "gpt-6.2-sol": {
+        inputPerMillion: 9,
+        outputPerMillion: 18,
+        cacheReadPerMillion: 1.5,
+        cacheWritePerMillion: 2.5,
+      },
+    });
+
+    for (const model of ["gpt-6.2-sol", "openai/gpt-6.2-sol", "gpt-6.2-sol-2026-11-17"]) {
+      expect(findModelPricing(model)).toMatchObject({
+        model: "gpt-6.2-sol",
+        input: 9,
+        output: 18,
+        cacheRead: 1.5,
+        cacheWrite: 2.5,
+        isFallback: false,
+      });
+    }
+    expect(estimateCostUsd("gpt-6.2-sol-2026-11-17", { input: 1_000_000 })).toBeCloseTo(9, 10);
+
+    clearPricingOverrides();
+
+    expect(findModelPricing("openai/gpt-6.2-sol")).toMatchObject({
+      model: "gpt-6.2-sol",
+      input: 2,
+      output: 10,
+      cacheRead: 0.1,
+      cacheWrite: 2.5,
+      isFallback: false,
+    });
+    expect(estimateCostUsd("gpt-6.2-sol-2026-11-17", { input: 1_000_000 })).toBeCloseTo(2, 10);
   });
 });

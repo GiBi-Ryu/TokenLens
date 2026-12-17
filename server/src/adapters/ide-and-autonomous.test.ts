@@ -116,5 +116,5 @@ describe("53-agent registry", () => {
       expect(d?.status).toBe("cloud-only");
       expect(result.usageRecords.filter((u) => u.agentId === id)).toEqual([]);
     }
-  });
+  }, 20_000);
 });

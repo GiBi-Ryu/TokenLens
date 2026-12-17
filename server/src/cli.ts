@@ -3,8 +3,9 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { TOKENLENS_VERSION, startServer } from "./index.ts";
+import { TOKENLENS_VERSION, resolveBindHost, startServer } from "./index.ts";
 import { createSeaAssetResolver, isSeaRuntime } from "./sea.ts";
+import { runLauncher } from "./launcher.ts";
 import {
   DAEMON_DEFAULT_PORT,
   getRunningDaemon,
@@ -16,7 +17,9 @@ import {
 
 /**
  * TokenLens production CLI (bundled to dist/cli.mjs).
- * Default/start/open: detached background daemon + browser.
+ * launch (or bare `tokenlens` in an interactive terminal): in-process
+ *   launcher with the live Neofetch-style TUI and synchronized shutdown.
+ * start/open: detached background daemon + browser.
  * serve: foreground server (the daemon spawner uses this internally).
  * stop/status: manage and inspect that daemon.
  * Only Node built-ins are used (node:util parseArgs for flags).
@@ -28,8 +31,9 @@ const HELP_LINES = [
   "TokenLens — local coding-agent token observability",
   "",
   "Usage:",
-  "  tokenlens [options]          Start the background daemon and open the dashboard",
-  "  tokenlens start [options]    Same as above",
+  "  tokenlens [options]          Interactive launcher in a terminal, otherwise start daemon",
+  "  tokenlens launch [options]   Run the in-process launcher with the live terminal UI",
+  "  tokenlens start [options]    Start the detached background daemon and open the dashboard",
   "  tokenlens serve [options]    Run the server in the foreground (internal)",
   "  tokenlens stop [options]     Stop the background daemon",
   "  tokenlens status [options]   Show daemon status (--json for machine output)",
@@ -39,7 +43,8 @@ const HELP_LINES = [
   "",
   "Options:",
   `  --port <n>                   Port to listen on (default ${DAEMON_DEFAULT_PORT})`,
-  "  --host <host>                Host to bind (always loopback; default 127.0.0.1)",
+  "  --strict-port                Fail instead of auto-selecting the next free port",
+  "  --host <host>                Host to bind (default 127.0.0.1; 0.0.0.0 enables LAN)",
   "  --demo                       Demo mode: bundled sample data, no local scanning",
   "  --dir <path>                 Data/home directory override for agent discovery",
   "  --index-db <path>            Path to TokenLens's own index database",
@@ -47,18 +52,22 @@ const HELP_LINES = [
   "  --poll-ms <n>                Background rescan interval in ms (0 disables)",
   "  --state-dir <path>           Daemon state directory (daemon.json/daemon.log)",
   "  --no-open                    Do not open a browser window",
+  "  --no-tui                     Disable the live terminal UI in launch mode",
+  "  --tui                        Force the live terminal UI in launch mode",
   "  --foreground                 Run in the foreground instead of detaching",
   "  --no-detach                  Same as --foreground",
   "  -h, --help                   Show this help",
   "  -v, --version                Show the version",
   "",
-  `The server runs detached in the background on 127.0.0.1:${DAEMON_DEFAULT_PORT}`,
-  "by default: closing this terminal or the browser tab does not stop it.",
-  "Running tokenlens again while it is active simply reopens the dashboard.",
-  "Stop it with tokenlens stop or the Stop Server button in the dashboard.",
+  "In an interactive terminal, `tokenlens` or `tokenlens launch` runs the",
+  "server in-process with the live terminal UI (o open, r rescan, Ctrl+C stop).",
+  "`tokenlens start` retains the detached background mode; closing the browser",
+  "tab never stops the server. Stop it with Ctrl+C, `tokenlens stop`, or the",
+  "authenticated Stop Server button in the localhost dashboard.",
   "",
   "Examples:",
   "  tokenlens",
+  "  tokenlens launch --no-open",
   "  tokenlens --demo --port 4173",
   "  tokenlens --no-open",
   "  tokenlens stop",
@@ -84,6 +93,9 @@ interface CliValues {
   "static-dir"?: string | undefined;
   "poll-ms"?: string | undefined;
   "shutdown-token"?: string | undefined;
+  "strict-port"?: boolean | undefined;
+  "no-tui"?: boolean | undefined;
+  tui?: boolean | undefined;
   json?: boolean | undefined;
   help?: boolean | undefined;
   version?: boolean | undefined;
@@ -174,7 +186,7 @@ async function serveForeground(values: CliValues): Promise<number> {
   const pollMs = demoMode ? 0 : parsePollMs(values["poll-ms"]);
   const handle = await startServer({
     port,
-    host: "127.0.0.1",
+    host: values.host?.trim() || "127.0.0.1",
     ...(staticDir ? { staticDir } : {}),
     ...(staticAssetResolver ? { staticAssetResolver } : {}),
     demoMode,
@@ -198,6 +210,7 @@ async function startCommand(values: CliValues): Promise<number> {
   }
   const stateDir = resolveStateDir(values["state-dir"]);
   const requestedPort = values.port ? parsePortValue(values.port, DAEMON_DEFAULT_PORT) : undefined;
+  if (values.host?.trim()) resolveBindHost(values.host.trim());
   const requestedMode = values.demo ? "demo" : "local";
   const running = await getRunningDaemon(stateDir);
   if (running) {
@@ -214,6 +227,7 @@ async function startCommand(values: CliValues): Promise<number> {
   const spawned = await spawnDaemon({
     stateDir,
     ...(requestedPort !== undefined ? { port: requestedPort } : {}),
+    ...(values.host?.trim() ? { host: values.host.trim() } : {}),
     demoMode: values.demo ?? false,
     ...(dataDir ? { dataDir } : {}),
     ...(values["index-db"]?.trim() ? { indexDbPath: path.resolve(values["index-db"].trim()) } : {}),
@@ -229,6 +243,35 @@ async function startCommand(values: CliValues): Promise<number> {
   console.log(`TokenLens started at ${url} (PID ${spawned.state.pid})`);
   if (shouldOpenBrowser(values)) openBrowser(url);
   return 0;
+}
+
+/**
+ * In-process interactive launcher (bare `tokenlens` in a TTY, or
+ * `tokenlens launch`). Keeps the server in this process, renders the live
+ * TUI, and exits 0 after Ctrl+C or an authenticated dashboard Stop Server.
+ */
+async function launchCommand(values: CliValues): Promise<number> {
+  const dataDir = values.dir?.trim() || values["data-dir"]?.trim() || undefined;
+  const pollMs = values.demo ? 0 : parsePollMs(values["poll-ms"]);
+  const requestedPort = values.port !== undefined
+    ? parsePortValue(values.port, DAEMON_DEFAULT_PORT)
+    : undefined;
+  if (values.host?.trim()) resolveBindHost(values.host.trim());
+  return runLauncher({
+    ...(requestedPort !== undefined ? { port: requestedPort } : {}),
+    strictPort: values["strict-port"] ?? false,
+    ...(values.host?.trim() ? { host: values.host.trim() } : {}),
+    demoMode: values.demo ?? false,
+    ...(dataDir ? { dataDir } : {}),
+    ...(values["index-db"]?.trim() ? { indexDbPath: path.resolve(values["index-db"].trim()) } : {}),
+    ...(values["static-dir"]?.trim() ? { staticDir: path.resolve(values["static-dir"].trim()) } : {}),
+    ...(pollMs !== undefined ? { pollMs } : {}),
+    ...(values["state-dir"]?.trim() ? { stateDir: path.resolve(values["state-dir"].trim()) } : {}),
+    noOpen: !shouldOpenBrowser(values),
+    ...(values["no-tui"] ? { noTui: true } : {}),
+    ...(values.tui ? { tui: true } : {}),
+    version: VERSION,
+  });
 }
 
 async function stopCommand(values: CliValues): Promise<number> {
@@ -293,6 +336,9 @@ export async function runCli(args: string[]): Promise<number> {
         "static-dir": { type: "string" },
         "poll-ms": { type: "string" },
         "shutdown-token": { type: "string" },
+        "strict-port": { type: "boolean" },
+        "no-tui": { type: "boolean" },
+        tui: { type: "boolean" },
         json: { type: "boolean" },
         help: { type: "boolean", short: "h" },
         version: { type: "boolean", short: "v" },
@@ -315,7 +361,17 @@ export async function runCli(args: string[]): Promise<number> {
   if (positionals.length > 1) {
     throw new UsageError(`Unexpected extra arguments: ${positionals.slice(1).join(" ")}`);
   }
-  switch (command ?? "start") {
+  // `tokenlens` with no subcommand in an interactive terminal launches the
+  // live TUI in-process. Non-TTY/scripted invocations keep the detached
+  // daemon behavior; `tokenlens start` always stays detached.
+  const explicitDetach = Boolean(values.detach || values["no-detach"] || values.foreground);
+  const interactiveDefault =
+    process.stdout.isTTY && process.stdin.isTTY && !explicitDetach;
+  const defaultCommand =
+    command ?? (values.tui && !values["no-tui"] ? "launch" : interactiveDefault ? "launch" : "start");
+  switch (defaultCommand) {
+    case "launch":
+      return launchCommand(values);
     case "start":
     case "open":
       return startCommand(values);

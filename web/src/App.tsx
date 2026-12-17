@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { AgentSession } from "@tokenlens/shared";
+import { normalizeLegacyAgentId, type AgentSession } from "@tokenlens/shared";
+import { applyPricingOverridesToSessions } from "@tokenlens/shared/pricing";
+import type { SettingsResponse } from "@tokenlens/shared/settings";
 import { CommandPalette } from "./components/CommandPalette";
 import { Navbar, type AppView } from "./components/Navbar";
 import { Overview } from "./components/Overview";
 import { SessionsView } from "./components/SessionsView";
 import { AgentsStatusModal } from "./components/AgentsStatusModal";
+import { SettingsView } from "./components/SettingsView";
 import {
   getAllSessions,
   getModelOptions,
@@ -27,7 +30,22 @@ import {
   type AgentFilter,
   type AgentRegistryEntry,
   type DateRangeFilter,
+  type ServerCapabilities,
 } from "./lib/data";
+import {
+  adoptServerAppearanceIfUnset,
+  applyAppearancePreferences,
+  fetchServerSettings,
+  getAppVersion,
+  loadAppearancePreferences,
+  loadOfflineSettings,
+  patchServerSettings,
+  saveAppearancePreferences,
+  saveOfflineSettings,
+  subscribeSystemTheme,
+  type AppearancePreferences,
+  type OfflineSettings,
+} from "./lib/preferences";
 
 export default function App() {
   // Optional deep links: ?view=sessions&session=<id>&palette=1
@@ -40,9 +58,21 @@ export default function App() {
   const [demoMode, setDemoMode] = useState<boolean>(isDemoEnv);
   const [loading, setLoading] = useState<boolean>(!isDemoEnv);
   const [refreshing, setRefreshing] = useState(false);
-  const [view, setView] = useState<AppView>(() =>
-    initialParams.get("view") === "sessions" ? "sessions" : "overview",
+  const [view, setView] = useState<AppView>(() => {
+    const requested = initialParams.get("view");
+    return requested === "sessions" || requested === "settings" ? requested : "overview";
+  });
+  const [appearance, setAppearance] = useState<AppearancePreferences>(() =>
+    loadAppearancePreferences(),
   );
+  const [offlineSettings, setOfflineSettings] = useState<OfflineSettings>(() =>
+    loadOfflineSettings(),
+  );
+  const [settingsData, setSettingsData] = useState<SettingsResponse | null>(null);
+  const [settingsLoading, setSettingsLoading] = useState<boolean>(() => !isDemoEnv);
+  const [serverCapabilities, setServerCapabilities] = useState<ServerCapabilities | null>(null);
+  const [serverCapabilitiesLoading, setServerCapabilitiesLoading] = useState<boolean>(() => !isDemoEnv);
+  const [serverVersion, setServerVersion] = useState<string | undefined>(undefined);
   const [agentFilter, setAgentFilter] = useState<AgentFilter>("all");
   const [dateRange, setDateRange] = useState<DateRangeFilter>("30d");
   const [selectedSessionId, setSelectedSessionId] = useState<string>(() => {
@@ -53,7 +83,6 @@ export default function App() {
   const [highlightMessageId, setHighlightMessageId] = useState<string | null>(null);
   const [highlightToolId, setHighlightToolId] = useState<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(() => initialParams.get("palette") === "1");
-  const [inspectorOpen, setInspectorOpen] = useState(true);
   const [agents, setAgents] = useState<AgentRegistryEntry[]>(() => deriveAgentsFromSessions(isDemoEnv ? getAllSessions() : []));
   const [agentsOpen, setAgentsOpen] = useState(false);
   const [modelFilter, setModelFilter] = useState("all");
@@ -63,15 +92,98 @@ export default function App() {
   const [stoppingServer, setStoppingServer] = useState(false);
   const [serverStopped, setServerStopped] = useState(false);
 
+  // Apply theme / accent / density immediately and follow OS changes in
+  // System mode. The inline script in index.html handles the pre-paint state.
+  useEffect(() => {
+    applyAppearancePreferences(appearance);
+    if (appearance.theme !== "system") return;
+    return subscribeSystemTheme(() => {
+      applyAppearancePreferences(appearance);
+    });
+  }, [appearance]);
+
   // CLI daemon mode advertises POST /api/shutdown via /api/health; dev
   // mode (npm run dev) and demo-env never do, so the button stays hidden.
   useEffect(() => {
     if (isDemoEnv) return;
     let cancelled = false;
     void loadServerCapabilities().then((caps) => {
-      if (!cancelled) setCanShutdown(caps.canShutdown);
-    }).catch(() => undefined);
+      if (cancelled) return;
+      setServerCapabilities(caps);
+      setCanShutdown(caps.canShutdown);
+      if (caps.version) setServerVersion(caps.version);
+    }).catch(() => undefined).finally(() => {
+      if (!cancelled) setServerCapabilitiesLoading(false);
+    });
+    void fetchServerSettings().then((data) => {
+      if (cancelled) return;
+      if (data) {
+        setSettingsData(data);
+        setServerVersion(data.version);
+        const adopted = adoptServerAppearanceIfUnset(data.settings);
+        if (adopted) setAppearance(adopted);
+      }
+    }).catch(() => undefined).finally(() => {
+      if (!cancelled) setSettingsLoading(false);
+    });
     return () => { cancelled = true; };
+  }, []);
+
+  const refreshSettings = useCallback(async (): Promise<SettingsResponse | null> => {
+    if (isDemoEnv) return null;
+    setSettingsLoading(true);
+    try {
+      const [data, caps] = await Promise.all([
+        fetchServerSettings(),
+        loadServerCapabilities({ refresh: true }).catch(() => null),
+      ]);
+      if (caps) {
+        setServerCapabilities(caps);
+        setCanShutdown(caps.canShutdown);
+        if (caps.version) setServerVersion(caps.version);
+      }
+      if (data) {
+        setSettingsData(data);
+        setServerVersion(data.version);
+        const adopted = adoptServerAppearanceIfUnset(data.settings);
+        if (adopted) setAppearance(adopted);
+      } else {
+        setSettingsData(null);
+      }
+      return data;
+    } catch {
+      return null;
+    } finally {
+      setSettingsLoading(false);
+    }
+  }, []);
+
+  // Refresh settings whenever the Settings view is opened (live daemon).
+  useEffect(() => {
+    if (view !== "settings" || isDemoEnv) return;
+    void refreshSettings();
+  }, [view, refreshSettings]);
+
+  const handleAppearanceChange = useCallback((next: AppearancePreferences) => {
+    const clean = saveAppearancePreferences(next);
+    setAppearance(clean);
+    if (!isDemoEnv) {
+      void patchServerSettings({ appearance: clean })
+        .then((response) => {
+          setSettingsData(response);
+          setServerVersion(response.version);
+        })
+        .catch(() => undefined);
+    }
+  }, []);
+
+  const handleOfflineSettingsChange = useCallback((next: OfflineSettings) => {
+    setOfflineSettings(saveOfflineSettings(next));
+  }, []);
+
+  const handleServerSettingsChange = useCallback((next: SettingsResponse) => {
+    setSettingsData(next);
+    setServerVersion(next.version);
   }, []);
 
   const handleStopServer = useCallback(async () => {
@@ -114,23 +226,56 @@ export default function App() {
   // Live SSE updates: reload sessions+agents when background scan completes.
   useEffect(() => {
     if (isDemoEnv || demoMode) return;
-    const unsub = subscribeLiveUpdates(() => {
-      void loadSessions().then((r) => { setSessions(r.sessions); setDemoMode(r.isDemoMode); }).catch(() => undefined);
-      void loadAgents().then(setAgents).catch(() => undefined);
-    });
+    const unsub = subscribeLiveUpdates(
+      () => {
+        void loadSessions().then((r) => { setSessions(r.sessions); setDemoMode(r.isDemoMode); }).catch(() => undefined);
+        void loadAgents().then(setAgents).catch(() => undefined);
+      },
+      () => {
+        setServerStopped(true);
+      },
+    );
     return unsub;
   }, [demoMode]);
 
-  // Keep the selection valid once (live) sessions arrive or are refreshed.
-  useEffect(() => {
-    if (sessions.length === 0) return;
-    if (!sessions.some((s) => s.id === selectedSessionId)) {
-      setSelectedSessionId(pickInitialSessionId(sessions));
-    }
-  }, [sessions, selectedSessionId]);
+  const effectiveDisabledAgents = settingsData?.settings.disabledAgents ?? offlineSettings.disabledAgents;
+  const effectivePricingOverrides = settingsData?.settings.pricingOverrides ?? offlineSettings.pricingOverrides;
+  const disabledAgentSet = useMemo(
+    () => new Set(effectiveDisabledAgents.map((id) => normalizeLegacyAgentId(id) ?? id)),
+    [effectiveDisabledAgents],
+  );
 
-  const modelOptions = useMemo(() => getModelOptions(sessions), [sessions]);
-  const providerOptions = useMemo(() => getProviderOptions(sessions), [sessions]);
+  // In demo/offline mode the sample dataset is filtered and priced locally
+  // with the same shared pricing pipeline; the live server already applies
+  // disabled agents and pricing overrides to /api/sessions.
+  const displayedSessions = useMemo(() => {
+    if (!demoMode) return sessions;
+    const base = disabledAgentSet.size > 0
+      ? sessions.filter((session) => {
+          const id = normalizeLegacyAgentId(session.agent) ?? session.agent;
+          return !disabledAgentSet.has(id);
+        })
+      : sessions;
+    return Object.keys(effectivePricingOverrides).length > 0
+      ? applyPricingOverridesToSessions(base, effectivePricingOverrides)
+      : base;
+  }, [demoMode, sessions, disabledAgentSet, effectivePricingOverrides]);
+
+  const demoAgentsForSettings = useMemo(
+    () => deriveAgentsFromSessions(sessions),
+    [sessions],
+  );
+
+  // Keep the selection valid once (live) sessions arrive or filters change.
+  useEffect(() => {
+    if (displayedSessions.length === 0) return;
+    if (!displayedSessions.some((s) => s.id === selectedSessionId)) {
+      setSelectedSessionId(pickInitialSessionId(displayedSessions));
+    }
+  }, [displayedSessions, selectedSessionId]);
+
+  const modelOptions = useMemo(() => getModelOptions(displayedSessions), [displayedSessions]);
+  const providerOptions = useMemo(() => getProviderOptions(displayedSessions), [displayedSessions]);
   const effectiveModelFilter = useMemo(() => {
     const key = normalizeModelFilter(modelFilter);
     if (!key) return "all";
@@ -151,23 +296,42 @@ export default function App() {
   }, [effectiveProviderFilter, providerFilter]);
 
   const filteredSessions = useMemo(
-    () => getSessions({ agent: agentFilter, dateRange, model: effectiveModelFilter, provider: effectiveProviderFilter, accounting: accountingFilter }, sessions),
-    [agentFilter, dateRange, sessions, effectiveModelFilter, effectiveProviderFilter, accountingFilter],
+    () => getSessions({ agent: agentFilter, dateRange, model: effectiveModelFilter, provider: effectiveProviderFilter, accounting: accountingFilter }, displayedSessions),
+    [agentFilter, dateRange, displayedSessions, effectiveModelFilter, effectiveProviderFilter, accountingFilter],
   );
   const stats = useMemo(
-    () => getOverviewStats({ agent: agentFilter, dateRange, model: effectiveModelFilter, provider: effectiveProviderFilter, accounting: accountingFilter }, sessions),
-    [agentFilter, dateRange, sessions, effectiveModelFilter, effectiveProviderFilter, accountingFilter],
+    () => getOverviewStats({ agent: agentFilter, dateRange, model: effectiveModelFilter, provider: effectiveProviderFilter, accounting: accountingFilter }, displayedSessions),
+    [agentFilter, dateRange, displayedSessions, effectiveModelFilter, effectiveProviderFilter, accountingFilter],
   );
-  const topAgents = useMemo(() => agents.filter((a) => a.status === "active").map((a) => a.id), [agents]);
-  const detectedAgents = useMemo(
-    () => agents.filter((a) => a.status === "active" || a.status === "detected-no-usage").map((a) => a.id),
-    [agents],
-  );
-  const activeAgentCount = useMemo(() => agents.filter((a) => a.status === "active").length, [agents]);
+  const topAgents = useMemo(() => {
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    for (const agent of agents) {
+      if (agent.status !== "active") continue;
+      const id = normalizeLegacyAgentId(agent.id) ?? agent.id;
+      if (!id || seen.has(id) || agent.disabled || disabledAgentSet.has(id)) continue;
+      seen.add(id);
+      ids.push(id);
+    }
+    return ids;
+  }, [agents, disabledAgentSet]);
+  const detectedAgents = useMemo(() => {
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    for (const agent of agents) {
+      if (agent.status !== "active" && agent.status !== "detected-no-usage") continue;
+      const id = normalizeLegacyAgentId(agent.id) ?? agent.id;
+      if (!id || seen.has(id) || agent.disabled || disabledAgentSet.has(id)) continue;
+      seen.add(id);
+      ids.push(id);
+    }
+    return ids;
+  }, [agents, disabledAgentSet]);
+  const activeAgentCount = topAgents.length;
 
   const openSession = useCallback(
     (sessionId: string, messageId?: string, toolCallId?: string) => {
-      const session = getSessionById(sessionId, sessions);
+      const session = getSessionById(sessionId, displayedSessions);
       setSelectedSessionId(sessionId);
       setHighlightMessageId(messageId ?? null);
       setHighlightToolId(toolCallId ?? null);
@@ -176,7 +340,7 @@ export default function App() {
       }
       setView("sessions");
     },
-    [agentFilter, sessions],
+    [agentFilter, displayedSessions],
   );
 
   const selectSessionFromSidebar = useCallback((sessionId: string) => {
@@ -200,6 +364,18 @@ export default function App() {
     }
   }, [refreshing]);
 
+  // Reload live sessions/agents after a settings mutation or rescan.
+  const handleSettingsDataChanged = useCallback(() => {
+    if (isDemoEnv || demoMode) return;
+    void loadSessions()
+      .then((result) => {
+        setSessions(result.sessions);
+        setDemoMode(result.isDemoMode);
+        void loadAgents(result.sessions).then(setAgents).catch(() => undefined);
+      })
+      .catch(() => undefined);
+  }, [demoMode]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
@@ -210,6 +386,8 @@ export default function App() {
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
   }, []);
+
+  const activeTab = view;
 
   if (serverStopped) {
     return (
@@ -247,14 +425,34 @@ export default function App() {
         onStopServer={canShutdown ? handleStopServer : undefined}
         stoppingServer={stoppingServer}
       />
-      {loading ? (
+      {view === "settings" ? (
+        <div key={activeTab} className="tokenlens-view-enter">
+          <SettingsView
+            appearance={appearance}
+            onAppearanceChange={handleAppearanceChange}
+            settingsData={settingsData}
+            settingsLoading={settingsLoading}
+            serverCapabilities={serverCapabilities}
+            serverCapabilitiesLoading={serverCapabilitiesLoading}
+            offlineSettings={offlineSettings}
+            onOfflineSettingsChange={handleOfflineSettingsChange}
+            demoMode={demoMode}
+            sessions={displayedSessions}
+            fallbackAgents={demoAgentsForSettings}
+            version={serverVersion ?? getAppVersion()}
+            onServerSettingsChange={handleServerSettingsChange}
+            onDataChanged={handleSettingsDataChanged}
+            onRefreshSettings={refreshSettings}
+          />
+        </div>
+      ) : loading ? (
         <main className="mx-auto flex w-full max-w-[1440px] px-4 py-6 sm:px-6">
           <div className="flex w-full flex-col items-center justify-center gap-2 rounded-lg border border-line bg-card px-6 py-16 text-center">
             <p className="text-[15px] font-medium text-primary-text">Loading local sessions…</p>
             <p className="text-[13px] text-muted-text">Reading sessions from this machine.</p>
           </div>
         </main>
-      ) : !demoMode && sessions.length === 0 ? (
+      ) : !demoMode && displayedSessions.length === 0 ? (
         <main className="mx-auto flex w-full max-w-[1440px] px-4 py-6 sm:px-6">
           <div className="flex w-full flex-col items-center justify-center gap-2 rounded-lg border border-line bg-card px-6 py-16 text-center">
             <p className="text-[15px] font-medium text-primary-text">No local sessions found</p>
@@ -264,35 +462,36 @@ export default function App() {
             </p>
           </div>
         </main>
-      ) : view === "overview" ? (
-        <Overview
-          stats={stats}
-          sessions={filteredSessions}
-          modelFilter={effectiveModelFilter}
-          onModelFilterChange={setModelFilter}
-          providerFilter={effectiveProviderFilter}
-          onProviderFilterChange={setProviderFilter}
-          accountingFilter={accountingFilter}
-          onAccountingFilterChange={setAccountingFilter}
-          modelOptions={modelOptions}
-          providerOptions={providerOptions}
-        />
       ) : (
-        <SessionsView
-          sessions={sessions}
-          agentFilter={agentFilter}
-          onAgentFilterChange={setAgentFilter}
-          selectedSessionId={selectedSessionId}
-          onSelectSession={selectSessionFromSidebar}
-          inspectorOpen={inspectorOpen}
-          onToggleInspector={() => setInspectorOpen((v) => !v)}
-          highlightMessageId={highlightMessageId}
-          highlightToolId={highlightToolId}
-        />
+        <div key={activeTab} className="tokenlens-view-enter">
+          {activeTab === "overview" ? (
+            <Overview
+              stats={stats}
+              sessions={filteredSessions}
+              modelFilter={effectiveModelFilter}
+              onModelFilterChange={setModelFilter}
+              providerFilter={effectiveProviderFilter}
+              onProviderFilterChange={setProviderFilter}
+              accountingFilter={accountingFilter}
+              onAccountingFilterChange={setAccountingFilter}
+              modelOptions={modelOptions}
+              providerOptions={providerOptions}
+            />
+          ) : (
+            <SessionsView
+              sessions={displayedSessions}
+              agentFilter={agentFilter}
+              selectedSessionId={selectedSessionId}
+              onSelectSession={selectSessionFromSidebar}
+              highlightMessageId={highlightMessageId}
+              highlightToolId={highlightToolId}
+            />
+          )}
+        </div>
       )}
       {paletteOpen && (
         <CommandPalette
-          sessions={sessions}
+          sessions={displayedSessions}
           onClose={() => setPaletteOpen(false)}
           onOpenSession={openSession}
         />

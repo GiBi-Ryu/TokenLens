@@ -17,6 +17,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { detectWsl } from "./platform/paths.ts";
 import { isSeaRuntime } from "./sea.ts";
+import { TOKENLENS_VERSION } from "./version.ts";
 
 /**
  * Cross-platform detached-daemon lifecycle for TokenLens.
@@ -33,7 +34,7 @@ import { isSeaRuntime } from "./sea.ts";
  * own shutdown endpoint; it never touches agent session data.
  */
 
-export const TOKENLENS_VERSION = "0.1.0";
+export { TOKENLENS_VERSION };
 export const DAEMON_DEFAULT_PORT = 4173;
 export const DAEMON_HOST = "127.0.0.1" as const;
 
@@ -42,7 +43,7 @@ export type DaemonMode = "local" | "demo";
 export interface DaemonState {
   pid: number;
   port: number;
-  host: "127.0.0.1";
+  host: string;
   startedAt: string;
   version: string;
   mode: DaemonMode;
@@ -192,7 +193,7 @@ function normalizeState(value: unknown): DaemonState | null {
   return {
     pid,
     port,
-    host: "127.0.0.1",
+    host: typeof r.host === "string" && r.host.trim() ? r.host.trim() : "127.0.0.1",
     startedAt: typeof r.startedAt === "string" && r.startedAt ? r.startedAt : new Date(0).toISOString(),
     version: typeof r.version === "string" && r.version ? r.version : TOKENLENS_VERSION,
     mode: r.mode === "demo" ? "demo" : "local",
@@ -273,7 +274,7 @@ export function fetchHealth(
   options?: { timeoutMs?: number | undefined; host?: string | undefined } | number,
 ): Promise<DaemonHealth | null> {
   const timeoutMs = typeof options === "number" ? options : options?.timeoutMs ?? HEALTH_TIMEOUT_MS;
-  const host = "127.0.0.1";
+  const host = (typeof options === "object" && options?.host?.trim()) || "127.0.0.1";
   return new Promise((resolve) => {
     let settled = false;
     const done = (v: DaemonHealth | null) => {
@@ -311,8 +312,8 @@ export function isTokenLensHealth(health: DaemonHealth | null | undefined): bool
   return Boolean(health && health.ok === true && health.service === "tokenlens-server");
 }
 
-async function fetchTokenLensHealth(port: number, timeoutMs: number): Promise<DaemonHealth | null> {
-  const health = await fetchHealth(port, { timeoutMs });
+async function fetchTokenLensHealth(port: number, timeoutMs: number, host = "127.0.0.1"): Promise<DaemonHealth | null> {
+  const health = await fetchHealth(port, { timeoutMs, host });
   return isTokenLensHealth(health) ? health : null;
 }
 
@@ -336,7 +337,11 @@ export async function getRunningDaemon(
     removeDaemonState(opts.stateDir, state.pid);
     return null;
   }
-  const health = await fetchTokenLensHealth(state.port, opts.healthTimeoutMs ?? HEALTH_TIMEOUT_MS);
+  const health = await fetchTokenLensHealth(
+    state.port,
+    opts.healthTimeoutMs ?? HEALTH_TIMEOUT_MS,
+    state.host || "127.0.0.1",
+  );
   if (!health) {
     removeDaemonState(opts.stateDir, state.pid);
     return null;
@@ -424,6 +429,13 @@ export async function spawnDaemon(options: SpawnDaemonOptions = {}): Promise<Run
   const version = options.version ?? TOKENLENS_VERSION;
   const shutdownToken = options.shutdownToken?.trim() || randomBytes(32).toString("hex");
   const dataDir = options.dataDir ?? options.dir;
+  const requestedHost = options.host?.trim();
+  const connectHost =
+    !requestedHost || requestedHost === "0.0.0.0" || requestedHost === "lan"
+      ? "127.0.0.1"
+      : requestedHost === "::"
+        ? "::1"
+        : requestedHost;
 
   const flags: string[] = ["--port", String(port), "--state-dir", stateDir, "--shutdown-token", shutdownToken];
   if (demoMode) flags.push("--demo");
@@ -431,6 +443,9 @@ export async function spawnDaemon(options: SpawnDaemonOptions = {}): Promise<Run
   if (options.indexDbPath) flags.push("--index-db", options.indexDbPath);
   if (options.pollMs !== undefined) flags.push("--poll-ms", String(options.pollMs));
   if (options.staticDir) flags.push("--static-dir", options.staticDir);
+  if (options.host && options.host.trim() && options.host.trim() !== "127.0.0.1") {
+    flags.push("--host", options.host.trim());
+  }
 
   const { command, prefixArgs } = resolveDaemonSpawnCommand(options);
   const args = [...prefixArgs, "serve", ...flags];
@@ -471,7 +486,7 @@ export async function spawnDaemon(options: SpawnDaemonOptions = {}): Promise<Run
   const expectedState: DaemonState = {
     pid: child.pid ?? -1,
     port,
-    host: DAEMON_HOST,
+    host: connectHost,
     startedAt: new Date().toISOString(),
     version,
     mode,
@@ -490,7 +505,7 @@ export async function spawnDaemon(options: SpawnDaemonOptions = {}): Promise<Run
   const timeoutMs = options.timeoutMs ?? SPAWN_TIMEOUT_MS;
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const health = await fetchTokenLensHealth(port, HEALTH_TIMEOUT_MS);
+    const health = await fetchTokenLensHealth(port, HEALTH_TIMEOUT_MS, connectHost);
     if (health) {
       const recorded = readDaemonState(stateDir);
       const state =
@@ -512,7 +527,7 @@ export async function spawnDaemon(options: SpawnDaemonOptions = {}): Promise<Run
   if (child.pid) removeDaemonState(stateDir, child.pid);
   const tail = readDaemonLogTail(stateDir, 20);
   throw new Error(
-    `TokenLens daemon failed to start on http://127.0.0.1:${port} within ${Math.round(timeoutMs / 1000)}s.` +
+    `TokenLens daemon failed to start on http://${connectHost}:${port} within ${Math.round(timeoutMs / 1000)}s.` +
       (tail ? `\n--- daemon.log (tail) ---\n${tail}` : `\nSee ${logPath} for details.`),
   );
 }
@@ -522,7 +537,7 @@ export const ensureDaemon = spawnDaemon;
 /** Alias kept for callers that phrase spawning as “starting”. */
 export const startDaemon = spawnDaemon;
 
-function postShutdown(port: number, token: string): Promise<boolean> {
+function postShutdown(port: number, token: string, host = "127.0.0.1"): Promise<boolean> {
   return new Promise((resolve) => {
     let settled = false;
     const done = (v: boolean) => { if (!settled) { settled = true; resolve(v); } };
@@ -530,7 +545,7 @@ function postShutdown(port: number, token: string): Promise<boolean> {
     try {
       req = httpRequest(
         {
-          host: "127.0.0.1",
+          host,
           port,
           path: "/api/shutdown",
           method: "POST",
@@ -580,7 +595,7 @@ export async function stopDaemon(
   if (!running) return { stopped: false, reason: "not-running" };
   const { pid, port, shutdownToken } = running.state;
 
-  await postShutdown(port, shutdownToken);
+  await postShutdown(port, shutdownToken, running.state.host || "127.0.0.1");
   if (!(await waitForExit(pid, SHUTDOWN_GRACE_MS))) {
     try { process.kill(pid, "SIGTERM"); } catch { /* already gone / no permission */ }
     if (!(await waitForExit(pid, SIGTERM_GRACE_MS))) {

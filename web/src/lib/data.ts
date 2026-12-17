@@ -150,20 +150,28 @@ async function fetchLiveSessions(): Promise<AgentSession[]> {
  * subtle Stop Server button (daemon mode only; never in `npm run dev`).
  */
 export interface ServerCapabilities {
+  /** True when the local TokenLens server answered `/api/health`. */
+  connected: boolean;
   canShutdown: boolean;
   demoMode: boolean;
   mode?: string | undefined;
   version?: string | undefined;
+  pollIntervalMs?: number | undefined;
+  lastScanAt?: string | null | undefined;
 }
 
 let cachedCapabilities: ServerCapabilities | null = null;
 let capabilitiesPromise: Promise<ServerCapabilities> | null = null;
 
-export async function loadServerCapabilities(): Promise<ServerCapabilities> {
-  if (isDemoEnv) return { canShutdown: false, demoMode: true, mode: "demo" };
-  if (cachedCapabilities) return cachedCapabilities;
-  if (capabilitiesPromise) return capabilitiesPromise;
-  capabilitiesPromise = (async (): Promise<ServerCapabilities> => {
+export async function loadServerCapabilities(
+  options: { refresh?: boolean } = {},
+): Promise<ServerCapabilities> {
+  if (isDemoEnv) return { connected: false, canShutdown: false, demoMode: true, mode: "demo" };
+  if (!options.refresh) {
+    if (cachedCapabilities) return cachedCapabilities;
+    if (capabilitiesPromise) return capabilitiesPromise;
+  }
+  const request = (async (): Promise<ServerCapabilities> => {
     try {
       const response = await fetch("/api/health");
       if (!response.ok) throw new Error(`/api/health failed: ${response.status}`);
@@ -173,21 +181,34 @@ export async function loadServerCapabilities(): Promise<ServerCapabilities> {
         demoMode?: unknown;
         mode?: unknown;
         version?: unknown;
+        pollIntervalMs?: unknown;
+        lastScanAt?: unknown;
       };
       const caps: ServerCapabilities = {
+        connected: true,
         canShutdown: payload.canShutdown === true || payload.allowShutdown === true,
         demoMode: payload.demoMode === true || payload.mode === "demo",
         ...(typeof payload.mode === "string" ? { mode: payload.mode } : {}),
         ...(typeof payload.version === "string" ? { version: payload.version } : {}),
+        ...(typeof payload.pollIntervalMs === "number" && Number.isFinite(payload.pollIntervalMs)
+          ? { pollIntervalMs: payload.pollIntervalMs }
+          : {}),
+        ...(typeof payload.lastScanAt === "string" || payload.lastScanAt === null
+          ? { lastScanAt: payload.lastScanAt as string | null }
+          : {}),
       };
       cachedCapabilities = caps;
       return caps;
     } catch {
-      capabilitiesPromise = null;
-      return { canShutdown: false, demoMode: false };
+      cachedCapabilities = null;
+      return { connected: false, canShutdown: false, demoMode: false };
     }
   })();
-  return capabilitiesPromise;
+  capabilitiesPromise = request;
+  void request.finally(() => {
+    if (capabilitiesPromise === request) capabilitiesPromise = null;
+  });
+  return request;
 }
 
 /**
@@ -204,7 +225,11 @@ export async function stopServer(): Promise<void> {
     const token = document.querySelector('meta[name="tokenlens-shutdown-token"]')?.getAttribute("content");
     if (token) headers["X-TokenLens-Shutdown"] = token;
   }
-  const response = await fetch("/api/shutdown", { method: "POST", headers });
+  const response = await fetch("/api/shutdown", {
+    method: "POST",
+    headers,
+    credentials: "same-origin",
+  });
   if (!response.ok) throw new Error(`/api/shutdown failed: ${response.status}`);
 }
 
@@ -276,6 +301,7 @@ export interface AgentRegistryEntry {
   usageCount: number;
   totalTokens: number;
   costUsd: number;
+  disabled?: boolean | undefined;
 }
 
 /** Derive registry view from sessions when /api/agents is unavailable (demo/offline). */
@@ -313,21 +339,40 @@ export async function loadAgents(sessions?: AgentSession[]): Promise<AgentRegist
   }
 }
 
-/** Subscribe to SSE live updates; returns unsubscribe. No-op in demo mode. */
-export function subscribeLiveUpdates(onUpdate: () => void): () => void {
+/**
+ * Subscribe to SSE live updates; returns unsubscribe. No-op in demo mode.
+ * The server broadcasts a final `shutdown` event before closing streams so
+ * dashboards show the stopped state immediately instead of reconnecting.
+ */
+export function subscribeLiveUpdates(
+  onUpdate: () => void,
+  onShutdown?: () => void,
+): () => void {
   if (isDemoEnv || typeof EventSource === "undefined") return () => undefined;
   let es: EventSource | null = null;
+  let closed = false;
   try {
     es = new EventSource("/api/events");
     es.onmessage = (ev) => {
       try {
         const data = JSON.parse(ev.data) as { type?: string };
         if (data.type === "scan-complete") onUpdate();
+        else if (data.type === "shutdown") {
+          closed = true;
+          try { es?.close(); } catch { /* ignore */ }
+          onShutdown?.();
+        }
       } catch { /* ignore ping frames */ }
     };
-    es.onerror = () => { /* browser retries automatically */ };
+    es.onerror = () => {
+      if (closed) return;
+      /* browser retries automatically while the server is reachable */
+    };
   } catch { return () => undefined; }
-  return () => { try { es?.close(); } catch { /* ignore */ } };
+  return () => {
+    closed = true;
+    try { es?.close(); } catch { /* ignore */ }
+  };
 }
 
 /** Client-side provider inference mirroring server pricing (for filtering demo/local sessions without provider fields). */
@@ -339,11 +384,16 @@ export function inferProviderLabel(model: string | undefined, explicit?: string 
   if (m.includes("gemini")) return "google";
   if (m.includes("deepseek")) return "deepseek";
   if (m.includes("qwen")) return "alibaba";
+  if (m.includes("glm") || m.includes("zhipu")) return "zhipu";
   if (m.includes("kimi") || m.includes("moonshot")) return "moonshot";
+  if (m.includes("minimax")) return "minimax";
   if (m.includes("llama") || m.includes("muse")) return "meta";
   if (m.includes("mistral") || m.includes("codestral")) return "mistral";
   if (m.includes("grok")) return "xai";
   if (m.includes("nova")) return "amazon";
+  if (m.includes("hy4")) return "hy";
+  if (m.includes("subq") || m.includes("savant")) return "subq";
+  if (m.includes("ollama") || /:\d+(?:\.\d+)?[bm]$/.test(m) || m.endsWith(":latest")) return "local";
   return "";
 }
 
@@ -485,6 +535,32 @@ export interface ModelBreakdown {
   sessions: number;
 }
 
+export interface ProjectUsageSlice {
+  id: string;
+  project: string;
+  tokens: number;
+  percentage: number;
+  cost: number | null;
+  sessions: number;
+  color: string;
+  isUnassigned?: boolean;
+  isOther?: boolean;
+  groupedProjects?: string[];
+}
+
+export const DEFAULT_MAX_VISIBLE_PROJECTS = 5;
+
+const UNASSIGNED_PROJECT = "Unassigned";
+const UNASSIGNED_PROJECT_COLOR = "#71717A";
+const OTHER_PROJECT_COLOR = "#52525B";
+const PROJECT_SLICE_COLORS = [
+  "#10B981",
+  "#38BDF8",
+  "#A78BFA",
+  "#F59E0B",
+  "#F43F5E",
+] as const;
+
 export interface ComputedOverviewStats extends OverviewStats {
   inputTokens: number;
   outputTokens: number;
@@ -498,12 +574,26 @@ export interface ComputedOverviewStats extends OverviewStats {
   byModelBreakdown: ModelBreakdown[];
   byAgentBreakdown: { agent: AgentId; name: string; tokens: number; costUsd: number; sessions: number }[];
   byProviderBreakdown: { provider: string; tokens: number; costUsd: number; sessions: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; reasoningTokens: number }[];
+  projectUsage: ProjectUsageSlice[];
 }
 
 interface SessionUsageSlice {
   tokens: TokenUsage;
   costUsd: number;
   provider: string;
+}
+
+interface FilteredUsageEntry {
+  session: AgentSession;
+  usage: SessionUsageSlice;
+}
+
+interface ProjectAccumulator {
+  project: string;
+  tokens: number;
+  cost: number;
+  hasCost: boolean;
+  sessions: number;
 }
 
 function emptyTokenUsage(): TokenUsage {
@@ -579,6 +669,163 @@ function sessionUsageSlice(session: AgentSession, selectedModelKey: string): Ses
   return { tokens, costUsd, provider: provider || sessionProvider || "unknown" };
 }
 
+type ProjectFieldCarrier = AgentSession & {
+  project?: string | null | undefined;
+  projectName?: string | null | undefined;
+};
+
+/** Normalize the real session project identifier (projectPath basename) for display and grouping. */
+export function normalizeProjectName(session: AgentSession): string {
+  const carrier = session as ProjectFieldCarrier;
+  let raw = "";
+  for (const candidate of [carrier.projectPath, carrier.projectName, carrier.project]) {
+    if (typeof candidate === "string" && candidate.trim().length > 0) {
+      raw = candidate.trim();
+      break;
+    }
+  }
+  if (!raw) return UNASSIGNED_PROJECT;
+
+  const normalizedRaw = raw.toLowerCase();
+  if (
+    normalizedRaw === "." ||
+    normalizedRaw === "unknown" ||
+    normalizedRaw === "none" ||
+    normalizedRaw === "unassigned"
+  ) {
+    return UNASSIGNED_PROJECT;
+  }
+
+  const segments = raw.replace(/[/\\]+$/g, "").split(/[/\\]+/).filter(Boolean);
+  const leaf = (segments[segments.length - 1] ?? "").trim();
+  const normalizedLeaf = leaf.toLowerCase();
+  if (
+    !leaf ||
+    normalizedLeaf === "." ||
+    normalizedLeaf === "unknown" ||
+    normalizedLeaf === "none" ||
+    normalizedLeaf === "unassigned"
+  ) {
+    return UNASSIGNED_PROJECT;
+  }
+  return leaf;
+}
+
+function collectFilteredUsage(filters: SessionFilters, pool: AgentSession[]): FilteredUsageEntry[] {
+  const sessions = getSessions(
+    {
+      agent: filters.agent ?? "all",
+      dateRange: filters.dateRange ?? "all",
+      model: filters.model,
+      provider: filters.provider,
+      accounting: filters.accounting,
+      query: filters.query,
+    },
+    pool,
+  );
+  const selectedModelKey = normalizeModelFilter(filters.model);
+  const entries: FilteredUsageEntry[] = [];
+  for (const session of sessions) {
+    const usage = sessionUsageSlice(session, selectedModelKey);
+    if (usage) entries.push({ session, usage });
+  }
+  return entries;
+}
+
+function aggregateProjectUsage(
+  entries: FilteredUsageEntry[],
+  maxVisibleProjects: number,
+): ProjectUsageSlice[] {
+  if (entries.length === 0) return [];
+
+  let totalTokens = 0;
+  const byProject = new Map<string, ProjectAccumulator>();
+  for (const { session, usage } of entries) {
+    const tokens = Number.isFinite(usage.tokens.total) ? Math.max(0, usage.tokens.total) : 0;
+    const cost =
+      typeof usage.costUsd === "number" && Number.isFinite(usage.costUsd)
+        ? usage.costUsd
+        : null;
+    totalTokens += tokens;
+
+    const project = normalizeProjectName(session);
+    const row =
+      byProject.get(project) ??
+      ({ project, tokens: 0, cost: 0, hasCost: false, sessions: 0 } satisfies ProjectAccumulator);
+    row.tokens += tokens;
+    if (cost !== null) {
+      row.cost += cost;
+      row.hasCost = true;
+    }
+    row.sessions += 1;
+    byProject.set(project, row);
+  }
+
+  if (totalTokens <= 0) return [];
+
+  const sorted = [...byProject.values()].sort(
+    (a, b) => b.tokens - a.tokens || a.project.localeCompare(b.project),
+  );
+  const cap = Number.isFinite(maxVisibleProjects)
+    ? Math.max(0, Math.floor(maxVisibleProjects))
+    : DEFAULT_MAX_VISIBLE_PROJECTS;
+  const visible = sorted.slice(0, cap);
+  const rolled = sorted.slice(cap);
+
+  const slices: ProjectUsageSlice[] = [];
+  let paletteIndex = 0;
+  for (const row of visible) {
+    const isUnassigned = row.project === UNASSIGNED_PROJECT;
+    const color = isUnassigned
+      ? UNASSIGNED_PROJECT_COLOR
+      : PROJECT_SLICE_COLORS[paletteIndex++ % PROJECT_SLICE_COLORS.length]!;
+    slices.push({
+      id: row.project,
+      project: row.project,
+      tokens: row.tokens,
+      percentage: totalTokens > 0 ? (row.tokens / totalTokens) * 100 : 0,
+      cost: row.hasCost ? row.cost : null,
+      sessions: row.sessions,
+      color,
+      ...(isUnassigned ? { isUnassigned: true } : {}),
+    });
+  }
+
+  if (rolled.length > 0) {
+    const tokens = rolled.reduce((sum, row) => sum + row.tokens, 0);
+    const hasCost = rolled.some((row) => row.hasCost);
+    const cost = hasCost ? rolled.reduce((sum, row) => sum + row.cost, 0) : null;
+    const sessions = rolled.reduce((sum, row) => sum + row.sessions, 0);
+    slices.push({
+      id: "__other__",
+      project: `Other (${rolled.length} projects)`,
+      tokens,
+      percentage: totalTokens > 0 ? (tokens / totalTokens) * 100 : 0,
+      cost,
+      sessions,
+      color: OTHER_PROJECT_COLOR,
+      isOther: true,
+      groupedProjects: rolled.map((row) => row.project),
+    });
+  }
+
+  return slices;
+}
+
+/**
+ * Pure project usage aggregation for the Overview donut. Uses the exact same
+ * filter and mixed-model slicing pipeline as getOverviewStats, so the sum of
+ * returned slice tokens always equals the Overview Total Tokens KPI.
+ */
+export function getProjectUsage(
+  filters: SessionFilters = {},
+  source?: AgentSession[],
+  maxVisibleProjects = DEFAULT_MAX_VISIBLE_PROJECTS,
+): ProjectUsageSlice[] {
+  const pool = source ?? activeSessions;
+  return aggregateProjectUsage(collectFilteredUsage(filters, pool), maxVisibleProjects);
+}
+
 function isoDateDaysBefore(anchorIso: string, daysAgo: number): string {
   const d = new Date(new Date(anchorIso).getTime() - daysAgo * 24 * 60 * 60 * 1000);
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -588,7 +835,7 @@ function isoDateDaysBefore(anchorIso: string, daysAgo: number): string {
 export function getOverviewStats(filters: SessionFilters = {}, source?: AgentSession[]): ComputedOverviewStats {
   const pool = source ?? activeSessions;
   const anchorIso = getAnchorIso(pool);
-  const sessions = getSessions({ agent: filters.agent ?? "all", dateRange: filters.dateRange ?? "all", model: filters.model, provider: filters.provider, accounting: filters.accounting }, pool);
+  const filteredUsage = collectFilteredUsage(filters, pool);
   const dateRange = filters.dateRange ?? "all";
   const selectedModelKey = normalizeModelFilter(filters.model);
   const selectedModelDisplay = selectedModelKey ? ((filters.model ?? "").trim() || selectedModelKey) : "";
@@ -608,9 +855,7 @@ export function getOverviewStats(filters: SessionFilters = {}, source?: AgentSes
   const byAgentMap = new Map<string, { agent: AgentId; name: string; tokens: number; costUsd: number; sessions: number }>();
   const byProviderMap = new Map<string, { provider: string; tokens: number; costUsd: number; sessions: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; reasoningTokens: number }>();
 
-  for (const session of sessions) {
-    const usage = sessionUsageSlice(session, selectedModelKey);
-    if (!usage) continue;
+  for (const { session, usage } of filteredUsage) {
     const t = usage.tokens;
     const costUsd = usage.costUsd;
     input += t.input;
@@ -714,6 +959,7 @@ export function getOverviewStats(filters: SessionFilters = {}, source?: AgentSes
     byModelBreakdown,
     byAgentBreakdown,
     byProviderBreakdown,
+    projectUsage: aggregateProjectUsage(filteredUsage, DEFAULT_MAX_VISIBLE_PROJECTS),
   };
 }
 

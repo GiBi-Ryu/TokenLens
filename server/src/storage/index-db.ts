@@ -8,6 +8,8 @@ import type { ScanCursor } from "../adapters/types.ts";
 
 export interface UsageQuery {
   agent?: string | undefined;
+  /** Canonical agent ids excluded from this query (tracks disabled agents). */
+  excludeAgents?: readonly string[] | undefined;
   model?: string | undefined;
   provider?: string | undefined;
   accounting?: string | undefined;
@@ -19,6 +21,8 @@ export interface UsageQuery {
 
 export interface OverviewQuery extends UsageQuery {
   granularity?: "day" | "week" | "month";
+  /** Optional read-time cost adjustment (pricing overrides); never mutates the DB. */
+  costTransform?: ((record: NormalizedUsage) => number) | undefined;
 }
 
 const SCHEMA_VERSION = 1;
@@ -209,6 +213,14 @@ export class IndexDb {
     let sessions = rows.map((r) => { try { return JSON.parse(r.payload_json) as AgentSession; } catch { return null; } }).filter(Boolean) as AgentSession[];
     const agent = q.agent ? normalizeLegacyAgentId(q.agent) : null;
     if (q.agent && q.agent !== "all") sessions = agent ? sessions.filter((s) => normalizeLegacyAgentId(s.agent) === agent) : [];
+    const excludedAgents = new Set<string>();
+    for (const raw of q.excludeAgents ?? []) {
+      const id = normalizeLegacyAgentId(raw) ?? raw.trim();
+      if (id) excludedAgents.add(id);
+    }
+    if (excludedAgents.size > 0) {
+      sessions = sessions.filter((s) => !excludedAgents.has(normalizeLegacyAgentId(s.agent) ?? s.agent));
+    }
     const modelKey = normalizeModelFilter(q.model);
     if (modelKey) sessions = sessions.filter((s) => sessionMatchesModel(s, modelKey));
     if (q.provider) sessions = sessions.filter((s) => (s.provider ?? "").toLowerCase() === q.provider!.toLowerCase() || s.messages.some((m) => (m.provider ?? "").toLowerCase() === q.provider!.toLowerCase()));
@@ -258,10 +270,30 @@ export class IndexDb {
         COALESCE(SUM(cache_read_tokens),0) as cr, COALESCE(SUM(cache_write_tokens),0) as cw,
         COALESCE(SUM(reasoning_tokens),0) as reas, COALESCE(SUM(cost),0) as cost_usd, COUNT(*) as records
       FROM usage_records ${clauses} GROUP BY provider ORDER BY tokens DESC`).all(...params) as Array<Record<string, unknown>>;
-    const usageRows = this.queryUsage({ ...q, limit: 200000 });
+    const rawUsageRows = this.queryUsage({ ...q, limit: 200000 });
+    const costTransform = q.costTransform;
+    const usageRows = costTransform
+      ? rawUsageRows.map((row) => ({ ...row, cost: costTransform(row) }))
+      : rawUsageRows;
     const granularity = q.granularity ?? "day";
     const buckets = bucketize(usageRows, granularity);
-    const cost = n(agg.cost);
+    const cost = costTransform
+      ? usageRows.reduce((sum, row) => sum + (row.cost ?? 0), 0)
+      : n(agg.cost);
+    const agentCosts = new Map<string, number>();
+    const modelCosts = new Map<string, number>();
+    const providerCosts = new Map<string, number>();
+    if (costTransform) {
+      for (const row of usageRows) {
+        const rowCost = row.cost ?? 0;
+        const agentKey = normalizeLegacyAgentId(String(row.agentId)) ?? String(row.agentId);
+        agentCosts.set(agentKey, (agentCosts.get(agentKey) ?? 0) + rowCost);
+        const modelKey = `${agentKey}\u0000${row.model || "unknown"}`;
+        modelCosts.set(modelKey, (modelCosts.get(modelKey) ?? 0) + rowCost);
+        const providerKey = row.provider ?? "unknown";
+        providerCosts.set(providerKey, (providerCosts.get(providerKey) ?? 0) + rowCost);
+      }
+    }
     // Session totals from sessions_cache honoring agent filter when usage is empty
     const hasSessionFilter = Boolean(
       (q.agent && q.agent !== "all") ||
@@ -282,9 +314,42 @@ export class IndexDb {
       estimatedCostUsd: cost, estCostUsd: cost,
       totalSessions,
       dailyActivity: buckets.map((b) => ({ date: b.date, tokens: b.tokens, sessions: b.sessions })),
-      byModel: byModelRows.map((r) => ({ model: String(r.model), agent: (normalizeLegacyAgentId(String(r.agent_id)) ?? String(r.agent_id)) as never, tokens: n(r.tokens), costUsd: n(r.cost_usd) })),
-      byAgent: byAgentRows.map((r) => ({ agent: (normalizeLegacyAgentId(String(r.agent_id)) ?? String(r.agent_id)) as never, name: String(r.agent_name ?? r.agent_id), tokens: n(r.tokens), costUsd: n(r.cost_usd), sessions: n(r.sessions), records: n(r.records) })),
-      byProvider: byProviderRows.map((r): ProviderStats => ({ provider: String(r.provider), tokens: n(r.tokens), inputTokens: n(r.inp), outputTokens: n(r.outp), cacheReadTokens: n(r.cr), cacheWriteTokens: n(r.cw), reasoningTokens: n(r.reas), costUsd: n(r.cost_usd), records: n(r.records) })),
+      byModel: byModelRows.map((r) => {
+        const agent = normalizeLegacyAgentId(String(r.agent_id)) ?? String(r.agent_id);
+        const model = String(r.model);
+        const lookupModel = model || "unknown";
+        return {
+          model,
+          agent: agent as never,
+          tokens: n(r.tokens),
+          costUsd: costTransform ? (modelCosts.get(`${agent}\u0000${lookupModel}`) ?? 0) : n(r.cost_usd),
+        };
+      }),
+      byAgent: byAgentRows.map((r) => {
+        const agent = normalizeLegacyAgentId(String(r.agent_id)) ?? String(r.agent_id);
+        return {
+          agent: agent as never,
+          name: String(r.agent_name ?? r.agent_id),
+          tokens: n(r.tokens),
+          costUsd: costTransform ? (agentCosts.get(agent) ?? 0) : n(r.cost_usd),
+          sessions: n(r.sessions),
+          records: n(r.records),
+        };
+      }),
+      byProvider: byProviderRows.map((r): ProviderStats => {
+        const provider = String(r.provider);
+        return {
+          provider,
+          tokens: n(r.tokens),
+          inputTokens: n(r.inp),
+          outputTokens: n(r.outp),
+          cacheReadTokens: n(r.cr),
+          cacheWriteTokens: n(r.cw),
+          reasoningTokens: n(r.reas),
+          costUsd: costTransform ? (providerCosts.get(provider) ?? 0) : n(r.cost_usd),
+          records: n(r.records),
+        };
+      }),
       timeSeries: buckets,
       granularity,
     };
@@ -294,6 +359,14 @@ export class IndexDb {
     const u = this.db.prepare("SELECT COUNT(*) as c FROM usage_records").get() as { c: number } | undefined;
     const s = this.db.prepare("SELECT COUNT(*) as c FROM sessions_cache").get() as { c: number } | undefined;
     return { usage: Number(u?.c ?? 0), sessions: Number(s?.c ?? 0) };
+  }
+
+  /** Real total token count across all indexed usage records (no cap, no estimate). */
+  totalTokens(): number {
+    const row = this.db
+      .prepare("SELECT COALESCE(SUM(total_tokens),0) as t FROM usage_records")
+      .get() as { t?: unknown } | undefined;
+    return typeof row?.t === "number" && Number.isFinite(row.t) ? row.t : 0;
   }
 
   agentTotals(): Map<string, { tokens: number; costUsd: number }> {
@@ -333,6 +406,15 @@ function buildWhere(q: UsageQuery): { clauses: string; params: string[] } {
   if (q.agent && q.agent !== "all") {
     const a = normalizeLegacyAgentId(q.agent);
     if (a) { parts.push("agent_id=?"); params.push(a); } else { parts.push("1=0"); }
+  }
+  const excludedAgents: string[] = [];
+  for (const raw of q.excludeAgents ?? []) {
+    const id = normalizeLegacyAgentId(raw) ?? raw.trim();
+    if (id && !excludedAgents.includes(id)) excludedAgents.push(id);
+  }
+  if (excludedAgents.length > 0) {
+    parts.push(`agent_id NOT IN (${excludedAgents.map(() => "?").join(",")})`);
+    params.push(...excludedAgents);
   }
   const modelKey = normalizeModelFilter(q.model);
   if (modelKey) { parts.push("LOWER(TRIM(COALESCE(model,''))) = ?"); params.push(modelKey); }

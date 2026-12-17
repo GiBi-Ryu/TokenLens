@@ -44,7 +44,7 @@ export function SpikeDot({ title }: { title?: string }) {
   return (
     <span
       className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-warn"
-      style={{ backgroundColor: "#F59E0B" }}
+      style={{ backgroundColor: "var(--tl-warn)" }}
       title={title ?? "Context spike"}
       aria-label={title ?? "Context spike"}
     />

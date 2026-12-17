@@ -80,9 +80,45 @@ export class BackgroundWatcher {
   private watchers: FSWatcher[] = [];
   private running: Promise<unknown> | null = null;
   private stopped = false;
+  private started = false;
+  private pollMs: number;
   revision = 0;
   lastScanAt = "";
-  constructor(private opts: WatcherOptions) {}
+  constructor(private opts: WatcherOptions) {
+    this.pollMs = this.normalizePollMs(opts.pollMs ?? 10_000);
+  }
+
+  private normalizePollMs(value: number): number {
+    return typeof value === "number" && Number.isFinite(value) && value >= 0
+      ? Math.floor(value)
+      : 0;
+  }
+
+  private schedulePoll(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    if (!this.started || this.stopped || this.pollMs <= 0) return;
+    this.timer = setInterval(() => {
+      void this.scanOnce(false).catch(() => undefined);
+    }, this.pollMs);
+    if (typeof this.timer === "object" && this.timer && "unref" in this.timer) {
+      (this.timer as { unref: () => void }).unref();
+    }
+  }
+
+  /** Dynamically reschedule (or pause, when 0) background polling. */
+  setPollMs(pollMs: number): void {
+    const next = this.normalizePollMs(pollMs);
+    if (next === this.pollMs) return;
+    this.pollMs = next;
+    if (this.started && !this.stopped) this.schedulePoll();
+  }
+
+  getPollMs(): number {
+    return this.pollMs;
+  }
 
   async scanOnce(full = false): Promise<{ changed: boolean; totalUsageRecords: number; totalSessions: number }> {
     if (this.running) return this.running as Promise<{ changed: boolean; totalUsageRecords: number; totalSessions: number }>;
@@ -103,11 +139,8 @@ export class BackgroundWatcher {
 
   start(): void {
     this.stopped = false;
-    const pollMs = this.opts.pollMs ?? 10_000;
-    if (pollMs > 0) {
-      this.timer = setInterval(() => { void this.scanOnce(false).catch(() => undefined); }, pollMs);
-      if (typeof this.timer === "object" && this.timer && "unref" in this.timer) (this.timer as { unref: () => void }).unref();
-    }
+    this.started = true;
+    this.schedulePoll();
     for (const dir of this.opts.watchDirs ?? []) {
       if (!existsSync(dir)) continue;
       try {
@@ -125,8 +158,11 @@ export class BackgroundWatcher {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.started = false;
     if (this.timer) clearInterval(this.timer);
+    this.timer = null;
     if (this.debounce) clearTimeout(this.debounce);
+    this.debounce = null;
     for (const w of this.watchers) { try { w.close(); } catch { /* ignore */ } }
     this.watchers = [];
     if (this.running) { try { await this.running; } catch { /* ignore */ } }
