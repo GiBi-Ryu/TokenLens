@@ -45,3 +45,7 @@ and the release process.
   `--host 0.0.0.0`/`--host lan` flag.
 - Shutdown is loopback-only and authenticated with a per-session token or the
   same-origin dashboard header.
+
+## License
+
+TokenLens is released under the [MIT License](LICENSE).
