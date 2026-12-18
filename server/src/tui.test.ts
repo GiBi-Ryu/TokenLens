@@ -378,8 +378,9 @@ describe("TokenLensTui lifecycle", () => {
 
     tui.flashStatus("Opened dashboard in browser", 20);
     expect(out.last()).toContain("Opened dashboard in browser");
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    expect(out.last()).toContain("TokenLens is running...");
+    await vi.waitFor(() => {
+      expect(out.last()).toContain("TokenLens is running...");
+    });
 
     input.emit("data", "r");
     await new Promise((resolve) => setTimeout(resolve, 10));
