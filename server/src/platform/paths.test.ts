@@ -42,7 +42,9 @@ describe("platform paths", () => {
     const dirs = opencodeDataDirs(ctx);
     expect(dirs.some((d) => d.endsWith("AppData/Local/opencode"))).toBe(true);
     expect(dirs.some((d) => d.endsWith("AppData/Roaming/opencode"))).toBe(true);
-    expect(dirs).toContain(join(usersRoot, "LENOVO", ".local", "share", "opencode"));
+    expect(dirs.map((d) => d.replace(/\\/g, "/"))).toContain(
+      join(usersRoot, "LENOVO", ".local", "share", "opencode").replace(/\\/g, "/"),
+    );
   });
   it("canonical path equivalence: /mnt/c == C:\\\\", () => {
     expect(canonicalPathKey("/mnt/c/Users/LENOVO/.codex/sessions/a.jsonl")).toBe(canonicalPathKey("C:\\Users\\lenovo\\.codex\\sessions\\a.jsonl"));

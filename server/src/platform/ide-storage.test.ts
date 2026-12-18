@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createDiscoveryContext } from "./paths.ts";
 import { ideGlobalStorageRoots, ideConfigRoots, jetbrainsStorageRoots } from "./ide-storage.ts";
@@ -26,9 +29,15 @@ describe("ide storage discovery", () => {
     expect(jetbrainsStorageRoots(ctx).length).toBeGreaterThanOrEqual(2);
   });
   it("wsl: includes windows-side + vscode-server", () => {
-    const ctx = createDiscoveryContext({ platform: "linux", homedir: "/home/t", env: { WSL_DISTRO_NAME: "Ubuntu" }, isWsl: true, wslUsersRoot: "/mnt/c/Users" });
-    const roots = ideConfigRoots(ctx);
-    expect(roots.some((r) => r.root.startsWith("/mnt/c/Users"))).toBe(true);
-    expect(ideGlobalStorageRoots(ctx).some((r) => r.root.includes(".vscode-server"))).toBe(true);
+    const usersRoot = mkdtempSync(join(tmpdir(), "tokenlens-ide-wsl-users-"));
+    try {
+      mkdirSync(join(usersRoot, "LENOVO"));
+      const ctx = createDiscoveryContext({ platform: "linux", homedir: "/home/t", env: { WSL_DISTRO_NAME: "Ubuntu" }, isWsl: true, wslUsersRoot: usersRoot });
+      const roots = ideConfigRoots(ctx).map((r) => r.root.replace(/\\/g, "/"));
+      expect(roots.some((r) => r.startsWith(usersRoot.replace(/\\/g, "/")))).toBe(true);
+      expect(ideGlobalStorageRoots(ctx).some((r) => r.root.includes(".vscode-server"))).toBe(true);
+    } finally {
+      rmSync(usersRoot, { recursive: true, force: true });
+    }
   });
 });

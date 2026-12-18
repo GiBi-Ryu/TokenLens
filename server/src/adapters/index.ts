@@ -72,7 +72,10 @@ export function loadAllSessions(options: LoadAllSessionsOptions = {}): LoadAllSe
   const ocOpts = withShared(options.opencode, options);
   let ocPath: string | null = null;
   try {
-    ocPath = discoverOpenCodeDb(ocOpts).dbPath;
+    const explicitDbPath = ocOpts.dbPath?.trim();
+    ocPath = explicitDbPath
+      ? (isExistingFile(explicitDbPath) ? explicitDbPath : null)
+      : discoverOpenCodeDb(ocOpts).dbPath;
     const sessions = ocPath ? listOpenCodeSessions(ocOpts) : [];
     addAll(sessions);
     sources.push({ agent: "opencode", found: ocPath !== null, path: ocPath, sessionCount: sessions.length });

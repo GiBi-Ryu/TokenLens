@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -214,7 +215,7 @@ describe("scripts/package-linux.mjs", () => {
       });
       const captured = readFileSync(capture, "utf8").trim().split("\n");
       expect(captured[0]).toBe("-e");
-      expect(captured[1]).toBe(bin);
+      expect(realpathSync(captured[1]!)).toBe(realpathSync(bin));
       expect(captured[2]).toBe("launch");
 
       // install-desktop-entry.sh installs executables + a valid desktop entry.
