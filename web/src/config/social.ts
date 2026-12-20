@@ -1,4 +1,4 @@
-// Centralized social profile configuration. Replace any placeholder URLs before public release.
+// Centralized social profile configuration.
 
 export type SocialPlatform = "GitHub" | "Instagram" | "LinkedIn" | "YouTube";
 
@@ -8,30 +8,26 @@ export interface SocialLink {
   isPlaceholder: boolean;
 }
 
-/**
- * Existing repository URL from launchers/install.sh and launchers/tokenlens.sh
- * is preserved for GitHub. The remaining platforms are explicit placeholders
- * until real profile URLs are provided.
- */
+/** Canonical public profile URLs for the social Connect links. */
 export const SOCIAL_LINKS: readonly SocialLink[] = [
   {
     platform: "GitHub",
-    href: "https://github.com/GiBi-Ryu/TokenLens",
+    href: "https://github.com/GiBi-Ryu",
     isPlaceholder: false,
   },
   {
     platform: "Instagram",
-    href: "https://instagram.com/YOUR_INSTAGRAM_HANDLE",
-    isPlaceholder: true,
+    href: "https://www.instagram.com/gibi.ryu/",
+    isPlaceholder: false,
   },
   {
     platform: "LinkedIn",
-    href: "https://linkedin.com/in/YOUR_LINKEDIN_HANDLE",
-    isPlaceholder: true,
+    href: "https://www.linkedin.com/in/chiranjibi-neupane-70abb0456/",
+    isPlaceholder: false,
   },
   {
     platform: "YouTube",
-    href: "https://youtube.com/@YOUR_YOUTUBE_CHANNEL",
-    isPlaceholder: true,
+    href: "https://www.youtube.com/@GiBi-Ryu",
+    isPlaceholder: false,
   },
 ] as const;

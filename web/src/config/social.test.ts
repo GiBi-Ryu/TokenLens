@@ -15,21 +15,37 @@ describe("SOCIAL_LINKS", () => {
     }
   });
 
-  it("preserves the existing repository URL and marks missing platforms as placeholders", () => {
+  it("uses the configured profile URLs with no placeholders", () => {
     const byPlatform = Object.fromEntries(
       SOCIAL_LINKS.map((link) => [link.platform, link]),
     );
 
-    expect(byPlatform.GitHub).toMatchObject({
-      href: "https://github.com/GiBi-Ryu/TokenLens",
-      isPlaceholder: false,
+    expect(byPlatform).toEqual({
+      GitHub: {
+        platform: "GitHub",
+        href: "https://github.com/GiBi-Ryu",
+        isPlaceholder: false,
+      },
+      Instagram: {
+        platform: "Instagram",
+        href: "https://www.instagram.com/gibi.ryu/",
+        isPlaceholder: false,
+      },
+      LinkedIn: {
+        platform: "LinkedIn",
+        href: "https://www.linkedin.com/in/chiranjibi-neupane-70abb0456/",
+        isPlaceholder: false,
+      },
+      YouTube: {
+        platform: "YouTube",
+        href: "https://www.youtube.com/@GiBi-Ryu",
+        isPlaceholder: false,
+      },
     });
 
-    for (const platform of ["Instagram", "LinkedIn", "YouTube"] as const) {
-      const link = byPlatform[platform];
-      expect(link).toBeDefined();
-      expect(link!.isPlaceholder).toBe(true);
-      expect(link!.href).toContain("YOUR_");
+    for (const link of SOCIAL_LINKS) {
+      expect(link.isPlaceholder).toBe(false);
+      expect(link.href).not.toContain("YOUR_");
     }
   });
 });

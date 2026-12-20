@@ -1373,13 +1373,13 @@ export function SettingsView({
               <div className="mt-4 divide-y divide-line border-t border-line">
                 {githubLink && (
                   <div className="flex items-center justify-between gap-3 py-[var(--tl-row-pad)]">
-                    <span className="text-xs text-muted-text">GitHub Repository</span>
+                    <span className="text-xs text-muted-text">GitHub Profile</span>
                     <a
                       href={githubLink.href}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1.5 font-mono text-[11px] text-secondary-text transition-colors hover:text-primary-text focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-line-strong"
-                      aria-label="GitHub Repository (opens in a new tab)"
+                      aria-label="GitHub Profile (opens in a new tab)"
                     >
                       {githubLink.href.replace(/^https?:\/\//, "")}
                       <ExternalLink size={12} strokeWidth={1.5} aria-hidden="true" />
