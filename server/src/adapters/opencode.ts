@@ -255,21 +255,22 @@ export const opencodeCandidateDirs = opencodeAllDataDirs;
 export function discoverOpenCodeDbs(options: OpenCodeDiscoveryOptions = {}): string[] {
   const out: string[] = [];
   const env = options.env ?? process.env;
+  const ctx = optsToCtx(options);
   const envDb = env.OPENCODE_DB?.trim();
   if (envDb && isExistingFile(envDb) && !out.includes(envDb)) out.push(envDb);
-  for (const dir of opencodeAllDataDirs(options)) {
+  for (const dir of _ocDirs(ctx)) {
     // dir may itself be a db file (OPENCODE_DB / TOKENLENS_DIR file form)
     if (isExistingFile(dir) && dir.endsWith(".db")) { if (!out.includes(dir)) out.push(dir); continue; }
     if (!existsSync(dir)) continue;
     // opencode.db first, then release channels deterministically
-    const primary = _pj(optsToCtx(options), dir, "opencode.db");
+    const primary = _pj(ctx, dir, "opencode.db");
     if (isExistingFile(primary) && !out.includes(primary)) out.push(primary);
     try {
       const entries = _rds(dir).filter((n) => /^opencode(-[A-Za-z0-9_-]+)?\.db$/i.test(n) && n !== "opencode.db").sort();
-      for (const e of entries) { const p = _pj(optsToCtx(options), dir, e); if (isExistingFile(p) && !out.includes(p)) out.push(p); }
+      for (const e of entries) { const p = _pj(ctx, dir, e); if (isExistingFile(p) && !out.includes(p)) out.push(p); }
     } catch { /* ignore */ }
     // nested opencode/ subdir form from env overrides
-    const nested = _pj(optsToCtx(options), dir, "opencode", "opencode.db");
+    const nested = _pj(ctx, dir, "opencode", "opencode.db");
     if (isExistingFile(nested) && !out.includes(nested)) out.push(nested);
   }
   // legacy single-db fallback (tests with homeDir fixtures)

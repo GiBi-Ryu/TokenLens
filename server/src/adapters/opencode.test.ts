@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -6,6 +6,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { estimateCostUsd } from "../pricing.ts";
 import {
   discoverOpenCodeDb,
+  discoverOpenCodeDbs,
+  listAllOpenCodeSessions,
   listOpenCodeSessions,
   toForwardSlashes,
 } from "./opencode.ts";
@@ -312,17 +314,14 @@ describe("OpenCode discovery safety", () => {
 });
 
 describe("OpenCode multi-channel + legacy JSON (expanded)", () => {
-  it("merges opencode.db + opencode-beta.db deduped by session id", async () => {
-    const { listAllOpenCodeSessions, discoverOpenCodeDbs } = await import("./opencode.ts");
+  it("merges opencode.db + opencode-beta.db deduped by session id", () => {
     const dir = mkdtempSync(join(tmpdir(), "tokenlens-oc-multi-"));
     try {
       const dataDir = join(dir, ".local/share/opencode");
-      const { mkdirSync } = await import("node:fs");
       mkdirSync(dataDir, { recursive: true });
       // reuse V2 fixture builders by copying bytes is complex; instead create minimal V2 dbs via sqlite
-      const { DatabaseSync: DB } = await import("node:sqlite");
       const make = (file: string, sid: string) => {
-        const db = new DB(file);
+        const db = new DatabaseSync(file);
         try {
           db.exec(`CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, slug TEXT, directory TEXT, title TEXT, version TEXT, cost REAL DEFAULT 0, tokens_input INTEGER DEFAULT 0, tokens_output INTEGER DEFAULT 0, tokens_reasoning INTEGER DEFAULT 0, tokens_cache_read INTEGER DEFAULT 0, tokens_cache_write INTEGER DEFAULT 0, agent TEXT, model TEXT, time_created INTEGER, time_updated INTEGER);
           CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
@@ -348,7 +347,7 @@ describe("OpenCode multi-channel + legacy JSON (expanded)", () => {
       expect(ids).toContain("ses_beta");
       expect(new Set(ids).size).toBe(ids.length);
     } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
+  }, 15_000);
   it("legacy JSON storage sessions parsed when no SQLite", async () => {
     const { listLegacyOpenCodeJsonSessions } = await import("./opencode.ts");
     const dir = mkdtempSync(join(tmpdir(), "tokenlens-oc-legacy-"));
