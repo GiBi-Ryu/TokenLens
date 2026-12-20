@@ -5,6 +5,7 @@ import {
   appDataDir,
   canonicalPathKey,
   expandHomePath,
+  joinLoosePath,
   localAppDataDir,
   macAppSupport,
   platformJoin,
@@ -201,7 +202,7 @@ function walkFiles(root: string, opts: { includeRootJson: boolean; includeStateW
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
       if (entry.isSymbolicLink()) continue;
-      const full = `${dir.replace(/[\\/]+$/, "")}/${entry.name}`;
+      const full = joinLoosePath(dir, entry.name);
       if (isSensitivePath(full) || isSensitiveFileName(entry.name)) continue;
       if (entry.isDirectory()) {
         if (shouldSkipDir(parentName, entry.name)) continue;

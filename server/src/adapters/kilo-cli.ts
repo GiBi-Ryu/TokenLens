@@ -3,6 +3,7 @@ import {
   appDataDir,
   canonicalPathKey,
   expandHomePath,
+  joinLoosePath,
   localAppDataDir,
   macAppSupport,
   platformJoin,
@@ -22,7 +23,7 @@ function pushUnique(out: string[], value: string): void {
 }
 
 function joinLoose(dir: string, name: string): string {
-  return `${dir.replace(/[\\/]+$/, "")}/${name}`;
+  return joinLoosePath(dir, name);
 }
 
 function addDbPath(out: string[], value: string | undefined): void {

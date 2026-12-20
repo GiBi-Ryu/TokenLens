@@ -3,6 +3,7 @@ import {
   appDataDir,
   canonicalPathKey,
   expandHomePath,
+  joinLoosePath,
   localAppDataDir,
   macAppSupport,
   platformJoin,
@@ -29,7 +30,7 @@ function homePaths(ctx: DiscoveryContext, rel: string[][]): string[] {
   return rel.map((parts) => platformJoin(ctx, ctx.homedir, ...parts));
 }
 function joinLoose(dir: string, ...parts: string[]): string {
-  return [dir.replace(/[\\/]+$/, ""), ...parts].join("/");
+  return joinLoosePath(dir, ...parts);
 }
 function pushAll(out: string[], values: Array<string | undefined>): void {
   for (const v of values) if (v && !out.includes(v)) out.push(v);

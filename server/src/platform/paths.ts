@@ -57,29 +57,52 @@ export function createDiscoveryContext(
 
 export const DEFAULT_WSL_USERS_ROOT = "/mnt/c/Users";
 
-export function platformJoin(ctx: DiscoveryContext, ...parts: string[]): string {
-  const clean = parts.filter((p) => p !== "" && p !== undefined);
-  if (ctx.platform === "win32") {
+function isWindowsStylePath(value: string | undefined): boolean {
+  if (!value) return false;
+  return /^[A-Za-z]:[\\/]/.test(value) || /^\\\\/.test(value) || value.includes("\\");
+}
+
+function joinForPlatform(platform: NodeJS.Platform, clean: string[]): string {
+  if (clean.length === 0) return "";
+  const first = clean[0];
+  if (platform === "win32") {
     // Keep absolute POSIX roots (e.g. injectable temp dirs in tests or
     // portable env overrides) usable on a POSIX host while still producing
     // native Windows separators for real drive-letter paths.
-    const first = clean[0];
     if (first?.startsWith("/") && !first.includes("\\")) return path.posix.join(...clean);
     return path.win32.join(...clean);
   }
+  // A Windows host temp directory may be passed to a mocked non-Windows
+  // context in tests (or a Windows override on a POSIX host). Preserve the
+  // separator style of that root instead of mixing `/` and `\`.
+  if (isWindowsStylePath(first)) return path.win32.join(...clean);
   return path.posix.join(...clean);
+}
+
+export function platformJoin(ctx: DiscoveryContext, ...parts: string[]): string {
+  const clean = parts.filter((p) => p !== "" && p !== undefined);
+  return joinForPlatform(ctx.platform, clean);
 }
 
 export const joinFor = (platform: NodeJS.Platform) => (...parts: string[]) =>
   {
     const clean = parts.filter((p) => p !== "" && p !== undefined);
-    if (platform === "win32") {
-      const first = clean[0];
-      if (first?.startsWith("/") && !first.includes("\\")) return path.posix.join(...clean);
-      return path.win32.join(...clean);
-    }
-    return path.posix.join(...clean);
+    return joinForPlatform(platform, clean);
   };
+
+/**
+ * Join path segments while preserving the separator style of the base path.
+ * Used by adapters that combine env override roots (which may be Windows
+ * paths on any host) with relative subpaths.
+ */
+export function joinLoosePath(dir: string, ...parts: string[]): string {
+  const windowsStyle = isWindowsStylePath(dir);
+  const base = windowsStyle
+    ? dir.replace(/\//g, "\\")
+    : dir.replace(/\\/g, "/");
+  const clean = [base, ...parts].filter((p) => p !== "");
+  return windowsStyle ? path.win32.join(...clean) : path.posix.join(...clean);
+}
 
 export function homeDir(ctx: DiscoveryContext): string { return ctx.homedir; }
 
@@ -272,19 +295,19 @@ export function splitPathList(
 ): string[] {
   const value = raw?.trim();
   if (!value) return [];
-  if (platform === "win32" || /^[A-Za-z]:[\\/]/.test(value) || value.includes(";")) {
-    if (value.includes(";")) return value.split(";").map((v) => v.trim()).filter(Boolean);
-  }
-  if (platform === "win32") return [value];
-  // POSIX list: split on `:` except a drive-letter colon at the start of a segment.
+  void platform;
+  // Semicolon lists are always Windows-style (including WSL fallback PATHs).
+  if (value.includes(";")) return value.split(";").map((v) => v.trim()).filter(Boolean);
+  // Colon lists: split on `:` except a drive-letter prefix such as `C:\` or
+  // `C:/` at the start of a segment. This keeps a single Windows drive path
+  // intact on every host while still splitting mocked POSIX lists.
   const out: string[] = [];
   let current = "";
   for (let i = 0; i < value.length; i += 1) {
     const ch = value[i]!;
     if (ch !== ":") { current += ch; continue; }
-    const prev = current[current.length - 1] ?? "";
     const next = value[i + 1] ?? "";
-    if (/[A-Za-z]/.test(prev) && (next === "\\" || next === "/") && (current.length === 1 || /[;:]$/.test(current.slice(0, -1)))) {
+    if (/^[A-Za-z]$/.test(current) && (next === "\\" || next === "/")) {
       current += ch;
       continue;
     }

@@ -121,7 +121,7 @@ describe("2026 audit: Kilo / Codebuff / Kimi", () => {
       db.prepare("INSERT INTO messages VALUES (?,?,?,?,?,?)").run(1, "t1", "assistant", "[]", JSON.stringify({ usage: { inputTokens: 7, outputTokens: 3 } }), 1767225601000);
     } catch { /* WAL setup can fail on exotic filesystems */ }
     const ctx = createDiscoveryContext({ platform: "linux", homedir: home, env: {}, isWsl: false });
-    expect(freebuffDesktopDbs(ctx)).toContain(dbPath);
+    expect(freebuffDesktopDbs(ctx).some((p) => canonicalPathKey(p) === canonicalPathKey(dbPath))).toBe(true);
     const before = statSync(dbPath).mtimeMs;
     const scan = await codebuffAdapter.scan(ctx);
     expect(scan.usageRecords.find((u) => u.sessionId === "t1")?.totalTokens).toBe(10);
@@ -311,8 +311,8 @@ describe("2026 audit: cross-OS binaries, extensions and incremental SQLite", () 
     writeFileSync(join(flatpakBin, "opencode"), "#!/bin/sh\n");
     writeFileSync(join(snapBin, "zed"), "#!/bin/sh\n");
     const ctx = createDiscoveryContext({ platform: "linux", homedir: home, env: { PATH: "/usr/bin" }, isWsl: false });
-    expect(findExecutable(ctx, ["opencode"])).toBe(join(flatpakBin, "opencode"));
-    expect(findExecutable(ctx, ["zed"])).toBe(join(snapBin, "zed"));
+    expect(canonicalPathKey(findExecutable(ctx, ["opencode"]) ?? "")).toBe(canonicalPathKey(join(flatpakBin, "opencode")));
+    expect(canonicalPathKey(findExecutable(ctx, ["zed"]) ?? "")).toBe(canonicalPathKey(join(snapBin, "zed")));
   });
 
   it("macOS finds ~/Applications .app bundles when PATH is stripped", () => {
@@ -320,7 +320,7 @@ describe("2026 audit: cross-OS binaries, extensions and incremental SQLite", () 
     const app = join(home, "Applications", "Zed.app");
     mkdirSync(app, { recursive: true });
     const ctx = createDiscoveryContext({ platform: "darwin", homedir: home, env: { PATH: "/usr/bin" }, isWsl: false });
-    expect(findDesktopAppInstall(ctx, ["Zed"])).toBe(app);
+    expect(canonicalPathKey(findDesktopAppInstall(ctx, ["Zed"]) ?? "")).toBe(canonicalPathKey(app));
   });
 
   it("extension-only installs report installed (0 sessions), not not-installed", async () => {

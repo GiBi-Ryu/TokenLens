@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import type { SessionMessage, TokenUsage, ToolCall } from "@tokenlens/shared";
-import { canonicalPathKey } from "../platform/paths.ts";
+import { canonicalPathKey, joinLoosePath } from "../platform/paths.ts";
 import { readIncrementalLines, cursorForFile } from "../scanner/watcher.ts";
 import type { ScanCursor } from "./types.ts";
 
@@ -245,7 +245,7 @@ export function expandHomeDirPath(raw: string | undefined, home: string): string
   if (!value) return undefined;
   if (value === "~") return home;
   if (value.startsWith("~/") || value.startsWith("~\\")) {
-    return `${home.replace(/[\\/]+$/, "")}/${value.slice(2).replace(/\\/g, "/")}`;
+    return joinLoosePath(home, ...value.slice(2).replace(/\\/g, "/").split("/"));
   }
   return value;
 }

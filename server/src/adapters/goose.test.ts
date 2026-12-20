@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterAll, describe, expect, it } from "vitest";
-import { createDiscoveryContext } from "../platform/paths.ts";
+import { canonicalPathKey, createDiscoveryContext } from "../platform/paths.ts";
 import { gooseAdapter, gooseDbPaths } from "./goose.ts";
 
 const dirs: string[] = [];
@@ -31,7 +31,7 @@ describe("goose adapter", () => {
     const past = new Date("2020-01-02T03:04:05.000Z"); utimesSync(dbPath, past, past);
     const before = statSync(dbPath).mtimeMs;
     const ctx = createDiscoveryContext({ platform: "linux", homedir: "/nonexistent-home-goose", env: { GOOSE_DATA_DIR: join(dbPath, "..") } });
-    expect(gooseDbPaths(ctx)).toContain(dbPath);
+    expect(gooseDbPaths(ctx).some((p) => canonicalPathKey(p) === canonicalPathKey(dbPath))).toBe(true);
     const det = await gooseAdapter.detect(ctx);
     expect(det.status).toBe("active");
     const result = await gooseAdapter.scan(ctx);

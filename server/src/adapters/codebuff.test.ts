@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterAll, describe, expect, it } from "vitest";
 import { normalizeLegacyAgentId } from "@tokenlens/shared";
-import { createDiscoveryContext } from "../platform/paths.ts";
+import { canonicalPathKey, createDiscoveryContext } from "../platform/paths.ts";
 import { codebuffAdapter, freebuffDesktopDbs } from "./codebuff.ts";
 
 const dirs: string[] = [];
@@ -101,7 +101,7 @@ describe("Codebuff / Freebuff adapter", () => {
       platform: "linux", homedir: home,
       env: { FREEBUFF_DESKTOP_DIR: desktop }, isWsl: false,
     });
-    expect(freebuffDesktopDbs(ctx)).toContain(dbPath);
+    expect(freebuffDesktopDbs(ctx).some((p) => canonicalPathKey(p) === canonicalPathKey(dbPath))).toBe(true);
     const det = await codebuffAdapter.detect(ctx);
     expect(det).toMatchObject({ status: "active", installed: true });
     const scan = await codebuffAdapter.scan(ctx);

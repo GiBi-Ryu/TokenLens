@@ -2,8 +2,10 @@ import { readdirSync, statSync } from "node:fs";
 import type { AgentId } from "@tokenlens/shared";
 import {
   appDataDir,
+  joinLoosePath,
   localAppDataDir,
   platformJoin,
+  splitPathList,
   userProfileDir,
   wslUserDirs,
   type DiscoveryContext,
@@ -25,19 +27,6 @@ function isWindowsLike(ctx: DiscoveryContext, p: string): boolean {
     || /^\/mnt\/[A-Za-z]\//.test(p);
 }
 
-function splitPathEnv(value: string | undefined, platform: NodeJS.Platform): string[] {
-  const raw = value?.trim();
-  if (!raw) return [];
-  if (platform === "win32") {
-    // Tests sometimes provide POSIX-list PATHs even on a mocked win32 ctx.
-    if (!raw.includes(";") && raw.includes(":")) return raw.split(":").filter(Boolean);
-    return raw.split(";").filter(Boolean);
-  }
-  // On POSIX/WSL, a semicolon list (Windows fallback PATH) is also accepted.
-  if (!raw.includes(":") && raw.includes(";")) return raw.split(";").filter(Boolean);
-  return raw.split(":").filter(Boolean);
-}
-
 function pushUnique(out: string[], ...values: Array<string | undefined | null>): void {
   for (const value of values) {
     const v = value?.trim();
@@ -48,20 +37,24 @@ function pushUnique(out: string[], ...values: Array<string | undefined | null>):
 
 function addPythonScriptDirs(out: string[], localAppData: string, appData: string, userProfile: string): void {
   const roots = [
-    `${localAppData}/Programs/Python`,
-    `${appData}/Python`,
-    `${userProfile}/AppData/Local/Programs/Python`,
-    `${userProfile}/AppData/Roaming/Python`,
+    joinLoosePath(localAppData, "Programs", "Python"),
+    joinLoosePath(appData, "Python"),
+    joinLoosePath(userProfile, "AppData", "Local", "Programs", "Python"),
+    joinLoosePath(userProfile, "AppData", "Roaming", "Python"),
   ];
   for (const root of roots) {
     try {
       for (const entry of readdirSync(root, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
-        pushUnique(out, `${root.replace(/\\/g, "/")}/${entry.name}/Scripts`);
+        pushUnique(out, joinLoosePath(root, entry.name, "Scripts"));
       }
     } catch { /* missing */ }
   }
-  pushUnique(out, `${localAppData}/Python/Scripts`, `${userProfile}/.pyenv/pyenv-win/shims`);
+  pushUnique(
+    out,
+    joinLoosePath(localAppData, "Python", "Scripts"),
+    joinLoosePath(userProfile, ".pyenv", "pyenv-win", "shims"),
+  );
 }
 
 function addNodeVersionManagerDirs(
@@ -78,11 +71,12 @@ function addNodeVersionManagerDirs(
   // nvm
   if (env.NVM_HOME?.trim()) pushUnique(out, env.NVM_HOME.trim());
   if (env.NVM_SYMLINK?.trim()) pushUnique(out, env.NVM_SYMLINK.trim());
-  pushUnique(out, `${appData}/nvm`, `${userProfile}/.nvm`);
+  pushUnique(out, joinLoosePath(appData, "nvm"), joinLoosePath(userProfile, ".nvm"));
   if (!win) {
+    const nvmVersions = joinLoosePath(userProfile, ".nvm", "versions", "node");
     try {
-      for (const entry of readdirSync(`${userProfile}/.nvm/versions/node`, { withFileTypes: true })) {
-        if (entry.isDirectory()) pushUnique(out, `${userProfile}/.nvm/versions/node/${entry.name}/bin`);
+      for (const entry of readdirSync(nvmVersions, { withFileTypes: true })) {
+        if (entry.isDirectory()) pushUnique(out, joinLoosePath(nvmVersions, entry.name, "bin"));
       }
     } catch { /* missing */ }
   }
@@ -90,23 +84,26 @@ function addNodeVersionManagerDirs(
   if (env.FNM_DIR?.trim()) pushUnique(out, env.FNM_DIR.trim());
   pushUnique(
     out,
-    `${appData}/fnm`,
-    `${localAppData}/fnm`,
-    `${userProfile}/.fnm/aliases/default/bin`,
-    `${userProfile}/.local/share/fnm/aliases/default/bin`,
-    `${userProfile}/Library/Application Support/fnm/aliases/default/bin`,
+    joinLoosePath(appData, "fnm"),
+    joinLoosePath(localAppData, "fnm"),
+    joinLoosePath(userProfile, ".fnm", "aliases", "default", "bin"),
+    joinLoosePath(userProfile, ".local", "share", "fnm", "aliases", "default", "bin"),
+    joinLoosePath(userProfile, "Library", "Application Support", "fnm", "aliases", "default", "bin"),
   );
   // volta
-  if (env.VOLTA_HOME?.trim()) pushUnique(out, `${env.VOLTA_HOME.trim()}/bin`, env.VOLTA_HOME.trim());
+  if (env.VOLTA_HOME?.trim()) {
+    pushUnique(out, joinLoosePath(env.VOLTA_HOME.trim(), "bin"), env.VOLTA_HOME.trim());
+  }
   pushUnique(
     out,
-    `${localAppData}/Volta/bin`,
-    `${localAppData}/Volta/tools/image/node`,
-    `${userProfile}/.volta/bin`,
+    joinLoosePath(localAppData, "Volta", "bin"),
+    joinLoosePath(localAppData, "Volta", "tools", "image", "node"),
+    joinLoosePath(userProfile, ".volta", "bin"),
   );
+  const voltaNodes = joinLoosePath(localAppData, "Volta", "tools", "image", "node");
   try {
-    for (const entry of readdirSync(`${localAppData}/Volta/tools/image/node`, { withFileTypes: true })) {
-      if (entry.isDirectory()) pushUnique(out, `${localAppData}/Volta/tools/image/node/${entry.name}/bin`);
+    for (const entry of readdirSync(voltaNodes, { withFileTypes: true })) {
+      if (entry.isDirectory()) pushUnique(out, joinLoosePath(voltaNodes, entry.name, "bin"));
     }
   } catch { /* missing */ }
 }
@@ -115,60 +112,63 @@ function windowsUserBinDirs(
   userHome: string,
   env: Record<string, string | undefined>,
 ): string[] {
-  const appData = env.APPDATA?.trim() || `${userHome}/AppData/Roaming`;
-  const localAppData = env.LOCALAPPDATA?.trim() || `${userHome}/AppData/Local`;
+  const appData = env.APPDATA?.trim() || joinLoosePath(userHome, "AppData", "Roaming");
+  const localAppData = env.LOCALAPPDATA?.trim() || joinLoosePath(userHome, "AppData", "Local");
   const userProfile = env.USERPROFILE?.trim() || userHome;
+  const app = (...parts: string[]) => joinLoosePath(appData, ...parts);
+  const local = (...parts: string[]) => joinLoosePath(localAppData, ...parts);
+  const profile = (...parts: string[]) => joinLoosePath(userProfile, ...parts);
   const out: string[] = [];
   pushUnique(
     out,
-    `${appData}/npm`,
-    `${localAppData}/Programs`,
-    `${localAppData}/pnpm`,
-    `${localAppData}/Microsoft/WindowsApps`,
-    `${userProfile}/.bun/bin`,
-    `${userProfile}/.local/bin`,
-    `${userProfile}/.cargo/bin`,
-    `${userProfile}/.amp/bin`,
-    `${userProfile}/.config/manicode`,
-    `${userProfile}/.config/freebuff-desktop`,
-    `${appData}/manicode`,
-    `${localAppData}/manicode`,
-    `${appData}/Freebuff`,
-    `${localAppData}/Freebuff`,
-    `${userProfile}/.kimi-code/bin`,
-    `${userProfile}/.kimi/bin`,
-    `${userProfile}/.pi/agent/bin`,
-    `${userProfile}/scoop/shims`,
+    app("npm"),
+    local("Programs"),
+    local("pnpm"),
+    local("Microsoft", "WindowsApps"),
+    profile(".bun", "bin"),
+    profile(".local", "bin"),
+    profile(".cargo", "bin"),
+    profile(".amp", "bin"),
+    profile(".config", "manicode"),
+    profile(".config", "freebuff-desktop"),
+    app("manicode"),
+    local("manicode"),
+    app("Freebuff"),
+    local("Freebuff"),
+    profile(".kimi-code", "bin"),
+    profile(".kimi", "bin"),
+    profile(".pi", "agent", "bin"),
+    profile("scoop", "shims"),
     env.ChocolateyInstall?.trim()
-      ? `${env.ChocolateyInstall.trim()}/bin`
+      ? joinLoosePath(env.ChocolateyInstall.trim(), "bin")
       : env.ProgramData?.trim()
-        ? `${env.ProgramData.trim()}/chocolatey/bin`
+        ? joinLoosePath(env.ProgramData.trim(), "chocolatey", "bin")
         : "C:/ProgramData/chocolatey/bin",
-    `${localAppData}/Microsoft/WinGet/Links`,
-    `${userProfile}/.volta/bin`,
-    `${localAppData}/Volta/bin`,
-    `${appData}/nvm`,
+    local("Microsoft", "WinGet", "Links"),
+    profile(".volta", "bin"),
+    local("Volta", "bin"),
+    app("nvm"),
     env.NVM_HOME?.trim(),
     env.NVM_SYMLINK?.trim(),
     env.FNM_DIR?.trim(),
-    `${appData}/fnm`,
-    `${localAppData}/fnm`,
-    `${localAppData}/qwen-code/bin`,
-    `${localAppData}/qwen-code/qwen-code/bin`,
-    `${appData}/Antigravity/bin`,
-    `${localAppData}/Programs/Antigravity IDE/bin`,
-    `${appData}/Antigravity/bin`,
-    `${userProfile}/.gemini/antigravity/bin`,
-    `${localAppData}/Programs/Kimi Code/bin`,
-    `${localAppData}/Programs/Kimi/bin`,
-    `${localAppData}/Programs/Freebuff/bin`,
-    `${localAppData}/Programs/Codebuff/bin`,
-    `${localAppData}/Programs/Codex/bin`,
-    `${localAppData}/Programs/Zed/bin`,
-    `${localAppData}/Programs/Crush/bin`,
-    `${localAppData}/Programs/Goose/bin`,
-    `${localAppData}/Programs/Hermes/bin`,
-    `${localAppData}/Programs/OpenClaw/bin`,
+    app("fnm"),
+    local("fnm"),
+    local("qwen-code", "bin"),
+    local("qwen-code", "qwen-code", "bin"),
+    app("Antigravity", "bin"),
+    local("Programs", "Antigravity IDE", "bin"),
+    app("Antigravity", "bin"),
+    profile(".gemini", "antigravity", "bin"),
+    local("Programs", "Kimi Code", "bin"),
+    local("Programs", "Kimi", "bin"),
+    local("Programs", "Freebuff", "bin"),
+    local("Programs", "Codebuff", "bin"),
+    local("Programs", "Codex", "bin"),
+    local("Programs", "Zed", "bin"),
+    local("Programs", "Crush", "bin"),
+    local("Programs", "Goose", "bin"),
+    local("Programs", "Hermes", "bin"),
+    local("Programs", "OpenClaw", "bin"),
   );
   addPythonScriptDirs(out, localAppData, appData, userProfile);
   addNodeVersionManagerDirs(out, { appData, localAppData, userProfile, env, win: true });
@@ -221,7 +221,7 @@ export function executableSearchDirs(ctx: DiscoveryContext): string[] {
   if (cached) return cached;
   const out: string[] = [];
   const env = ctx.env;
-  pushUnique(out, ...splitPathEnv(env.PATH ?? env.Path, ctx.platform));
+  pushUnique(out, ...splitPathList(env.PATH ?? env.Path, ctx.platform));
 
   if (ctx.platform === "win32") {
     pushUnique(out, ...windowsUserBinDirs(userProfileDir(ctx), env));
@@ -313,8 +313,7 @@ function findInDirectory(
         ? index.lower.get(variant.toLowerCase())
         : undefined;
     if (!matched) continue;
-    const sep = trimmed.includes("\\") ? "\\" : "/";
-    const candidate = `${trimmed}${sep}${matched}`;
+    const candidate = joinLoosePath(trimmed, matched);
     if (isFile(candidate)) return candidate;
   }
   return null;
@@ -401,9 +400,9 @@ export function findDesktopAppInstall(ctx: DiscoveryContext, names: string[]): s
         for (const variant of [...new Set([name, name.toLowerCase()])]) {
           pushUnique(
             candidates,
-            `${userHome}/AppData/Local/Programs/${variant}`,
-            `${userHome}/AppData/Local/${variant}`,
-            `${userHome}/AppData/Roaming/${variant}`,
+            joinLoosePath(userHome, "AppData", "Local", "Programs", variant),
+            joinLoosePath(userHome, "AppData", "Local", variant),
+            joinLoosePath(userHome, "AppData", "Roaming", variant),
           );
         }
       }
@@ -432,7 +431,7 @@ export function findDesktopAppInstall(ctx: DiscoveryContext, names: string[]): s
   }
   if (ctx.isWsl) {
     for (const userHome of wslUserDirs(ctx, [])) {
-      roots.push(`${userHome}/AppData/Local/Programs`);
+      roots.push(joinLoosePath(userHome, "AppData", "Local", "Programs"));
     }
   }
   const needles = clean.map((n) => n.toLowerCase()).filter((n) => n.length >= 4);
@@ -446,7 +445,7 @@ export function findDesktopAppInstall(ctx: DiscoveryContext, names: string[]): s
     for (const entry of entries) {
       const lower = entry.toLowerCase();
       if (!needles.some((needle) => lower.includes(needle))) continue;
-      const candidate = root.includes("\\") ? `${root.replace(/\\+$/, "")}\\${entry}` : `${root.replace(/\/+$/, "")}/${entry}`;
+      const candidate = joinLoosePath(root, entry);
       if (isDir(candidate) || isFile(candidate)) return candidate;
     }
   }

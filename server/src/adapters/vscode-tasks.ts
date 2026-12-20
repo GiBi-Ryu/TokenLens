@@ -2,7 +2,7 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import type { AgentId, AgentSession, SessionMessage, NormalizedUsage } from "@tokenlens/shared";
 import { getAgentName } from "@tokenlens/shared";
 import { estimateCostUsd, inferProvider } from "../pricing.ts";
-import { platformJoin, canonicalPathKey, splitPathList, type DiscoveryContext } from "../platform/paths.ts";
+import { platformJoin, joinLoosePath, canonicalPathKey, splitPathList, type DiscoveryContext } from "../platform/paths.ts";
 import { ideExtensionRoot, ideExtensionInstallRoots, firstIdeExtensionInstall } from "../platform/ide-storage.ts";
 import { probeAgentInstallation } from "../platform/binary.ts";
 import { stableRecordId } from "../scanner/dedup.ts";
@@ -191,7 +191,7 @@ export function parseVscodeTaskDir(agentId: AgentId, taskDir: string): { session
 }
 
 function joinPlatform(dir: string, file: string): string {
-  return `${dir.replace(/[\\/]+$/, "")}/${file}`;
+  return joinLoosePath(dir, file);
 }
 function numField(v: unknown): number { return typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0; }
 function tsOf(v: unknown): string | null {

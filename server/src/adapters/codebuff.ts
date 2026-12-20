@@ -5,6 +5,7 @@ import {
   appDataDir,
   canonicalPathKey,
   expandHomePath,
+  joinLoosePath,
   localAppDataDir,
   macAppSupport,
   platformJoin,
@@ -45,7 +46,7 @@ function pushUnique(out: string[], value: string | undefined): void {
 }
 
 function joinLoose(dir: string, ...parts: string[]): string {
-  return [dir.replace(/[\\/]+$/, ""), ...parts].join("/");
+  return joinLoosePath(dir, ...parts);
 }
 
 function dedupe(values: string[]): string[] {

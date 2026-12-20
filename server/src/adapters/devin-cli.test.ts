@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterAll, describe, expect, it } from "vitest";
 import { SUPPORTED_AGENTS } from "@tokenlens/shared";
-import { createDiscoveryContext } from "../platform/paths.ts";
+import { canonicalPathKey, createDiscoveryContext } from "../platform/paths.ts";
 import {
   base44Adapter,
   boltAdapter,
@@ -115,8 +115,10 @@ describe("Devin CLI local SQLite discovery", () => {
       isWsl: false,
     });
 
-    expect(devinCliDbPaths(ctx)[0]).toBe(dbPath);
-    expect(devinCliDataDirs(ctx)).toContain(join(appData, "devin", "cli"));
+    expect(canonicalPathKey(devinCliDbPaths(ctx)[0] ?? "")).toBe(canonicalPathKey(dbPath));
+    expect(
+      devinCliDataDirs(ctx).some((p) => canonicalPathKey(p) === canonicalPathKey(join(appData, "devin", "cli"))),
+    ).toBe(true);
     const detection = await devinCliAdapter.detect(ctx);
     expect(detection).toMatchObject({ installed: true, status: "active" });
     const scan = await devinCliAdapter.scan(ctx);
@@ -141,9 +143,11 @@ describe("Devin CLI local SQLite discovery", () => {
     });
 
     const paths = devinCliDbPaths(ctx);
-    expect(paths.indexOf(dbPath)).toBeGreaterThanOrEqual(0);
-    expect(paths.indexOf(join(home, "AppData", "Roaming", "devin", "cli", "sessions.db"))).toBeLessThan(
-      paths.indexOf(dbPath),
+    const canonicalPaths = paths.map((p) => canonicalPathKey(p));
+    const appDataDb = join(home, "AppData", "Roaming", "devin", "cli", "sessions.db");
+    expect(canonicalPaths.indexOf(canonicalPathKey(dbPath))).toBeGreaterThanOrEqual(0);
+    expect(canonicalPaths.indexOf(canonicalPathKey(appDataDb))).toBeLessThan(
+      canonicalPaths.indexOf(canonicalPathKey(dbPath)),
     );
     expect((await devinCliAdapter.scan(ctx)).usageRecords.find((usage) => usage.sessionId === "fallback-session")?.totalTokens).toBe(150);
   });
@@ -159,7 +163,7 @@ describe("Devin CLI local SQLite discovery", () => {
       isWsl: false,
     });
 
-    expect(devinCliDbPaths(ctx)[0]).toBe(dbPath);
+    expect(canonicalPathKey(devinCliDbPaths(ctx)[0] ?? "")).toBe(canonicalPathKey(dbPath));
     expect((await devinCliAdapter.detect(ctx)).status).toBe("active");
     const scan = await devinCliAdapter.scan(ctx);
     expect(scan.sessions.find((session) => session.id === "unix-session")?.totalTokens.total).toBe(150);
@@ -177,7 +181,7 @@ describe("Devin CLI local SQLite discovery", () => {
       isWsl: false,
     });
 
-    expect(devinCliDbPaths(ctx)[0]).toBe(dbPath);
+    expect(canonicalPathKey(devinCliDbPaths(ctx)[0] ?? "")).toBe(canonicalPathKey(dbPath));
     expect((await devinCliAdapter.scan(ctx)).usageRecords.find((usage) => usage.sessionId === "xdg-session")?.totalTokens).toBe(150);
   });
 
@@ -208,10 +212,12 @@ describe("Devin CLI local SQLite discovery", () => {
     });
 
     const paths = devinCliDbPaths(ctx);
-    expect(paths.indexOf(cassDb)).toBeGreaterThanOrEqual(0);
-    expect(paths.indexOf(cassDb)).toBeLessThan(paths.indexOf(chiselDb));
-    expect(paths.indexOf(chiselDb)).toBeLessThan(paths.indexOf(devinDb));
-    expect(paths.indexOf(devinDb)).toBeLessThan(paths.indexOf(homeDb));
+    const canonicalPaths = paths.map((p) => canonicalPathKey(p));
+    const indexOfPath = (p: string) => canonicalPaths.indexOf(canonicalPathKey(p));
+    expect(indexOfPath(cassDb)).toBeGreaterThanOrEqual(0);
+    expect(indexOfPath(cassDb)).toBeLessThan(indexOfPath(chiselDb));
+    expect(indexOfPath(chiselDb)).toBeLessThan(indexOfPath(devinDb));
+    expect(indexOfPath(devinDb)).toBeLessThan(indexOfPath(homeDb));
     const scan = await devinCliAdapter.scan(ctx);
     for (const sid of ["cass-session", "chisel-session", "devin-dir-session", "home-session"]) {
       expect(scan.usageRecords.some((usage) => usage.sessionId === sid && usage.totalTokens === 150)).toBe(true);
@@ -270,7 +276,7 @@ describe("Devin CLI local SQLite discovery", () => {
     });
     const byDir = await devinCliAdapter.detect(dirCtx);
     expect(byDir).toMatchObject({ installed: true, status: "detected-no-usage" });
-    expect(byDir.detectedPaths).toContain(cliDir);
+    expect(byDir.detectedPaths.some((p) => canonicalPathKey(p) === canonicalPathKey(cliDir))).toBe(true);
 
     const dbCtxHome = tmp("tl-devin-empty-db-");
     const dbPath = join(dbCtxHome, ".local", "share", "devin", "cli", "sessions.db");
@@ -284,7 +290,7 @@ describe("Devin CLI local SQLite discovery", () => {
     });
     const byDb = await devinCliAdapter.detect(dbCtx);
     expect(byDb).toMatchObject({ installed: true, status: "detected-no-usage" });
-    expect(byDb.detectedPaths).toContain(dbPath);
+    expect(byDb.detectedPaths.some((p) => canonicalPathKey(p) === canonicalPathKey(dbPath))).toBe(true);
   });
 
   it("reports tokenless sessions honestly with 0 tokens and no fabricated usage", async () => {

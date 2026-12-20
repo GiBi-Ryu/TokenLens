@@ -2,7 +2,17 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { createDiscoveryContext, canonicalPathKey, detectWsl, opencodeDataDirs, xdgDataHome, listWslUsers } from "./paths.ts";
+import {
+  createDiscoveryContext,
+  canonicalPathKey,
+  detectWsl,
+  joinLoosePath,
+  opencodeDataDirs,
+  platformJoin,
+  splitPathList,
+  xdgDataHome,
+  listWslUsers,
+} from "./paths.ts";
 import { opencodeAllDataDirs, discoverOpenCodeDbs } from "../adapters/opencode.ts";
 
 const tmps: string[] = [];
@@ -28,6 +38,21 @@ describe("platform paths", () => {
     expect(dirs).toContain("AppData/Roaming/opencode");
     expect(dirs).toContain("AppData/Local/opencode");
     expect(dirs).toContain("C:/Users/Tester/.local/share/opencode");
+  });
+  it("preserves Windows separators when tests pass Windows roots to mocked POSIX contexts", () => {
+    const ctx = createDiscoveryContext({
+      platform: "linux",
+      homedir: "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\tl-test",
+      env: {},
+      isWsl: false,
+    });
+    expect(platformJoin(ctx, ctx.homedir, ".local", "share", "flatpak", "exports", "bin"))
+      .toBe("C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\tl-test\\.local\\share\\flatpak\\exports\\bin");
+    expect(joinLoosePath("C:\\Users\\RUNNER~1\\Temp\\x", ".config", "freebuff-desktop"))
+      .toBe("C:\\Users\\RUNNER~1\\Temp\\x\\.config\\freebuff-desktop");
+    expect(splitPathList("C:\\Users\\RUNNER~1\\Temp\\bin", "win32"))
+      .toEqual(["C:\\Users\\RUNNER~1\\Temp\\bin"]);
+    expect(splitPathList("/tmp/a:/tmp/b", "win32")).toEqual(["/tmp/a", "/tmp/b"]);
   });
   it("wsl: detects via env and /proc, enumerates users skipping system dirs", () => {
     expect(detectWsl({ WSL_DISTRO_NAME: "Ubuntu" })).toBe(true);

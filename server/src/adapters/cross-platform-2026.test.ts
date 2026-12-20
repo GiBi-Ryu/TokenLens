@@ -80,7 +80,7 @@ describe("Crush cross-OS + timestamps", () => {
       env: { LOCALAPPDATA: local, APPDATA: join(home, "AppData", "Roaming"), USERPROFILE: home },
       isWsl: false,
     });
-    expect(crushDbPaths(ctx).some((p) => p.endsWith(".crush/crush.db"))).toBe(true);
+    expect(crushDbPaths(ctx).some((p) => p.replace(/\\/g, "/").endsWith(".crush/crush.db"))).toBe(true);
     const scan = await crushAdapter.scan(ctx);
     expect(scan.sessions.some((s) => s.id === "s1")).toBe(true);
   });
