@@ -32,14 +32,14 @@ See token usage, estimated API costs, sessions, and agent activity across your m
 
 <!-- Terminal launcher preview — intentionally shown first. -->
 <p align="center">
-  <img src="https://i.ibb.co/0R71Z6Bt/Screenshot-2026-12-20-165304.png" alt="TokenLens terminal launcher" width="100%">
+  <img src="https://i.ibb.co/v4HY9fkS/Screenshot-2026-12-20-165410.png" alt="TokenLens terminal launcher" width="100%">
   <br>
   <sub>01 / The live terminal launcher</sub>
 </p>
 
 <!-- Web dashboard preview. -->
 <p align="center">
-  <img src="https://i.ibb.co/qYd56hpv/Screenshot-2026-12-20-165410.png" alt="TokenLens web dashboard" width="100%">
+  <img src="https://i.ibb.co/KpPB7fNw/Screenshot-2026-12-20-165304.png" alt="TokenLens web dashboard" width="100%">
   <br>
   <sub>02 / The local dashboard</sub>
 </p>
