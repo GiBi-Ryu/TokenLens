@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { X } from "lucide-react";
+import { cloudOnlyAgentDetail, JULES_SUNSET_NOTICE } from "@tokenlens/shared";
 import type { AgentRegistryEntry } from "../lib/data";
 import { agentColor } from "../lib/data";
 import { formatCompact, formatNumber, formatUsd } from "../lib/format";
@@ -15,8 +16,61 @@ const GROUPS: Array<{ key: string; label: string; match: (a: AgentRegistryEntry)
   { key: "active", label: "Active", match: (a) => a.status === "active" },
   { key: "detected", label: "Detected — usage unavailable", match: (a) => a.status === "detected-no-usage" },
   { key: "not-installed", label: "Not installed", match: (a) => a.status === "not-installed" },
-  { key: "cloud-only", label: "Cloud-only", match: (a) => a.status === "cloud-only" },
+  { key: "cloud-only", label: "Cloud / Detection-only", match: (a) => a.status === "cloud-only" },
 ];
+
+function statusDetail(agent: AgentRegistryEntry): string {
+  if (agent.status === "cloud-only") {
+    if (agent.id === "jules") {
+      return agent.installed
+        ? `installed (cloud-backed) · ${JULES_SUNSET_NOTICE}`
+        : `Runs in Google cloud — ${JULES_SUNSET_NOTICE}; no local token file on disk`;
+    }
+    return agent.reason || cloudOnlyAgentDetail(agent.id);
+  }
+  if (agent.status === "detected-no-usage") {
+    return agent.reason ?? "Installed locally; no trustworthy local token ledger found";
+  }
+  if (agent.status === "not-installed") {
+    return "No local install or session data found";
+  }
+  return "";
+}
+
+function StatusBadge({ agent }: { agent: AgentRegistryEntry }) {
+  if (agent.status === "active") {
+    return (
+      <span className="inline-flex items-center gap-1.5 rounded-full border border-ok/30 bg-ok/10 px-2 py-0.5 text-[10px] font-medium leading-3 text-primary-text">
+        <span className="inline-block h-1.5 w-1.5 rounded-full bg-ok" aria-hidden="true" />
+        Active
+      </span>
+    );
+  }
+  if (agent.status === "cloud-only") {
+    return (
+      <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-well px-2 py-0.5 text-[10px] font-medium leading-3 text-muted-text">
+        <span
+          className="inline-block h-1.5 w-1.5 rounded-full"
+          style={{ backgroundColor: "var(--tl-agent-cloud)" }}
+          aria-hidden="true"
+        />
+        Cloud-only
+      </span>
+    );
+  }
+  if (agent.status === "detected-no-usage") {
+    return (
+      <span className="inline-flex items-center rounded-full border border-line bg-well px-2 py-0.5 text-[10px] leading-3 text-muted-text">
+        Detected · usage unavailable
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center rounded-full border border-line bg-well px-2 py-0.5 text-[10px] leading-3 text-muted-text">
+      Not installed
+    </span>
+  );
+}
 
 export function AgentsStatusModal({ agents, onClose, onSelectAgent }: Props) {
   const [group, setGroup] = useState<string>("active");
@@ -57,7 +111,7 @@ export function AgentsStatusModal({ agents, onClose, onSelectAgent }: Props) {
             <ul className="space-y-1">
               {visible.map((a) => (
                 <li key={a.id}>
-                  <button type="button" onClick={() => { if (a.status === "active") { onSelectAgent?.(a.id); onClose(); } }} disabled={a.status !== "active"} className={`flex w-full items-center justify-between gap-3 rounded px-3 py-2 text-left ${a.status === "active" ? "hover:bg-hover" : "cursor-default"}`} title={a.reason ?? a.id}>
+                  <button type="button" onClick={() => { if (a.status === "active") { onSelectAgent?.(a.id); onClose(); } }} disabled={a.status !== "active"} className={`flex w-full items-start justify-between gap-3 rounded px-3 py-2 text-left ${a.status === "active" ? "hover:bg-hover" : "cursor-default"}`} title={a.reason ?? a.id}>
                     <span className="flex min-w-0 items-center gap-2">
                       <AgentDot agent={a.id} />
                       <span className="min-w-0">
@@ -65,13 +119,21 @@ export function AgentsStatusModal({ agents, onClose, onSelectAgent }: Props) {
                         <span className="block truncate font-mono text-[11px] text-muted-text">{a.id} · {a.category} · {a.capability}</span>
                       </span>
                     </span>
-                    <span className="shrink-0 text-right">
-                      {a.status === "active" ? (
-                        <span className="font-mono text-[12px] text-primary-text tabular-nums">{formatCompact(a.totalTokens)} tok · {formatUsd(a.costUsd)}</span>
+                    <span className="flex max-w-[340px] shrink-0 flex-col items-end gap-1 text-right">
+                      <span className="flex items-center gap-2">
+                        <StatusBadge agent={a} />
+                        {a.status === "active" && (
+                          <span className="font-mono text-[12px] text-primary-text tabular-nums">{formatCompact(a.totalTokens)} tok · {formatUsd(a.costUsd)}</span>
+                        )}
+                      </span>
+                      <span className="line-clamp-2 text-[11px] leading-4 text-muted-text" title={statusDetail(a)}>
+                        {statusDetail(a)}
+                      </span>
+                      {a.status === "cloud-only" ? (
+                        <span className="block font-mono text-[11px] text-muted-text tabular-nums">0 local tokens</span>
                       ) : (
-                        <span className="max-w-[260px] truncate text-[11px] text-muted-text" title={a.reason}>{a.reason ?? a.status}</span>
+                        <span className="block font-mono text-[11px] text-muted-text tabular-nums">{formatNumber(a.sessionCount)} sessions</span>
                       )}
-                      <span className="block font-mono text-[11px] text-muted-text tabular-nums">{formatNumber(a.sessionCount)} sessions</span>
                     </span>
                   </button>
                 </li>
@@ -80,7 +142,7 @@ export function AgentsStatusModal({ agents, onClose, onSelectAgent }: Props) {
           )}
         </div>
         <div className="shrink-0 border-t border-line px-4 py-2.5 text-[11px] text-muted-text">
-          Detected–unavailable agents are installed locally but expose no trustworthy local token ledger; TokenLens never fabricates counts or scrapes cloud accounts. Dot: <span className="inline-block h-2 w-2 rounded-full align-middle" style={{ backgroundColor: agentColor("opencode") }} aria-hidden="true" /> category color (see DESIGN.md).
+          Detected–unavailable agents are installed locally but expose no trustworthy local token ledger. Cloud-only agents run in the browser/cloud and stay at 0 local tokens — TokenLens never fabricates counts or scrapes cloud accounts or cookies. Dot: <span className="inline-block h-2 w-2 rounded-full align-middle" style={{ backgroundColor: agentColor("opencode") }} aria-hidden="true" /> category color (see DESIGN.md).
         </div>
       </div>
     </div>

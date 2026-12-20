@@ -6,6 +6,7 @@ import type {
   UsageAccounting,
 } from "@tokenlens/shared";
 import {
+  deriveAgentsFromSessions,
   getOverviewStats,
   getProjectUsage,
   normalizeProjectName,
@@ -405,5 +406,37 @@ describe("getProjectUsage", () => {
       "Alpha",
       "Zeta",
     ]);
+  });
+});
+
+describe("deriveAgentsFromSessions", () => {
+  it("keeps cloud-only products cloud-only with 0 tokens and does not misclassify Devin CLI", () => {
+    const agents = deriveAgentsFromSessions([]);
+    const byId = new Map(agents.map((agent) => [agent.id, agent]));
+    for (const id of ["devin", "jules", "replit-agent", "bolt", "lovable", "v0", "base44"] as const) {
+      const agent = byId.get(id);
+      expect(agent?.status).toBe("cloud-only");
+      expect(agent?.installed).toBe(false);
+      expect(agent?.totalTokens).toBe(0);
+      expect(agent?.reason).toBeTruthy();
+    }
+    expect(byId.get("jules")?.reason).toContain("December 31, 2026");
+    expect(byId.get("devin-cli")?.status).toBe("not-installed");
+    expect(byId.get("devin-cli")?.reason).toBeUndefined();
+  });
+
+  it("reports Devin CLI as active when local sessions with tokens exist", () => {
+    const session = makeSession({
+      id: "devin-cli-session",
+      agent: "devin-cli",
+      totalTokens: makeTokenUsage(150),
+    });
+    const agent = deriveAgentsFromSessions([session]).find((item) => item.id === "devin-cli");
+    expect(agent).toMatchObject({
+      status: "active",
+      installed: true,
+      sessionCount: 1,
+      totalTokens: 150,
+    });
   });
 });

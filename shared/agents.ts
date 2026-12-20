@@ -56,7 +56,7 @@ export const SUPPORTED_AGENTS = [
   { id: "lovable", name: "Lovable", category: "cloud", adapter: "lovable" },
   { id: "v0", name: "Vercel v0", category: "cloud", adapter: "v0" },
   { id: "base44", name: "Base44", category: "cloud", adapter: "base44" },
-  { id: "codebuff", name: "Codebuff", category: "terminal", adapter: "codebuff" },
+  { id: "codebuff", name: "Codebuff / Freebuff", category: "terminal", adapter: "codebuff" },
 
   // Other popular AI development tools
   { id: "gpt-pilot", name: "GPT Pilot", category: "autonomous", adapter: "gpt-pilot" },
@@ -80,6 +80,7 @@ export const LEGACY_AGENT_ALIASES: Record<string, AgentId> = {
   claude: "claude-code",
   codex: "codex-cli",
   gemini: "gemini-cli",
+  freebuff: "codebuff",
 };
 
 export function normalizeLegacyAgentId(id: string | null | undefined): AgentId | null {
@@ -89,6 +90,45 @@ export function normalizeLegacyAgentId(id: string | null | undefined): AgentId |
   const aliased = LEGACY_AGENT_ALIASES[clean];
   if (aliased) return aliased;
   return BY_ID.has(clean) ? (clean as AgentId) : null;
+}
+
+/**
+ * Cloud/browser products that expose no trustworthy local token ledger.
+ * Kept in one shared registry so server detection and web fallbacks agree
+ * (for example, Devin web stays cloud-only while Devin CLI is local terminal).
+ */
+export const CLOUD_ONLY_AGENT_IDS = [
+  "devin",
+  "jules",
+  "replit-agent",
+  "bolt",
+  "lovable",
+  "v0",
+  "base44",
+] as const;
+
+export type CloudOnlyAgentId = (typeof CLOUD_ONLY_AGENT_IDS)[number];
+
+const CLOUD_ONLY_AGENT_SET = new Set<string>(CLOUD_ONLY_AGENT_IDS);
+
+export function isCloudOnlyAgent(id: string | null | undefined): boolean {
+  const normalized = normalizeLegacyAgentId(id);
+  return normalized !== null && CLOUD_ONLY_AGENT_SET.has(normalized);
+}
+
+export const CLOUD_ONLY_DEFAULT_DETAIL =
+  "Runs in browser/cloud — no local token file on disk";
+
+export const JULES_SUNSET_NOTICE =
+  "Google Jules is sunsetting December 31, 2026 (read-only export mode)";
+
+/** Concise, honest explanation shown in the Agents registry for cloud-only products. */
+export function cloudOnlyAgentDetail(id: string | null | undefined): string {
+  const normalized = normalizeLegacyAgentId(id);
+  if (normalized === "jules") {
+    return `Runs in Google cloud — ${JULES_SUNSET_NOTICE}; no local token file on disk`;
+  }
+  return CLOUD_ONLY_DEFAULT_DETAIL;
 }
 
 export function isAgentId(value: unknown): value is AgentId {

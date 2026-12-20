@@ -1,5 +1,5 @@
 import type { AgentId, AgentName, AgentSession, DetectionResult, OverviewStats, SessionMessage, TokenUsage } from "@tokenlens/shared";
-import { SUPPORTED_AGENTS, getAgentName, normalizeLegacyAgentId } from "@tokenlens/shared";
+import { SUPPORTED_AGENTS, getAgentName, normalizeLegacyAgentId, isCloudOnlyAgent, cloudOnlyAgentDetail } from "@tokenlens/shared";
 import mockData from "../../../shared/mock-data.json";
 
 /**
@@ -313,13 +313,13 @@ export function deriveAgentsFromSessions(sessions: AgentSession[]): AgentRegistr
     const tokens = pool.reduce((sum, s) => sum + s.totalTokens.total, 0);
     const cost = pool.reduce((sum, s) => sum + s.estimatedCostUsd, 0);
     const active = pool.length > 0 && tokens > 0;
-    const cloud = spec.category === "cloud" || spec.id === "devin" || spec.id === "jules";
+    const cloud = isCloudOnlyAgent(spec.id);
     return {
       id: spec.id, name: spec.name, category: spec.category, adapter: spec.adapter,
       status: active ? "active" : cloud ? "cloud-only" : "not-installed",
       installed: active, capability: active ? "full-replay-and-tokens" : "detection-only",
       detectedPaths: [], sessionCount: pool.length, usageCount: pool.length, totalTokens: tokens, costUsd: cost,
-      ...(cloud ? { reason: "Cloud/web-only product; no local token ledger" } : {}),
+      ...(cloud ? { reason: cloudOnlyAgentDetail(spec.id) } : {}),
     } as AgentRegistryEntry;
   });
 }

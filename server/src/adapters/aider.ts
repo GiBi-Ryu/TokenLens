@@ -1,10 +1,11 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import type { AgentId, AgentSession, NormalizedUsage, SessionMessage } from "@tokenlens/shared";
 import { getAgentName } from "@tokenlens/shared";
-import { estimateCostUsd } from "../pricing.ts";
-import { platformJoin, canonicalPathKey, type DiscoveryContext } from "../platform/paths.ts";
+import { estimateCostUsd, inferProvider } from "../pricing.ts";
+import { appDataDir, canonicalPathKey, expandHomePath, localAppDataDir, macAppSupport, platformJoin, splitPathList, userProfileDir, wslUserDirs, xdgConfigHome, type DiscoveryContext } from "../platform/paths.ts";
+import { probeAgentInstallation } from "../platform/binary.ts";
 import { stableRecordId } from "../scanner/dedup.ts";
-import { asRecord, collectFiles, cursorsForFiles, deriveFilesTouched, emptyTokens, readJsonLines, str, sumMessageTokens, titleFromFirstUser, applyContextSizes } from "./shared.ts";
+import { asRecord, collectFiles, cursorsForFiles, deriveFilesTouched, emptyTokens, isSensitivePath, isoFromTimestamp, readJsonLines, str, sumMessageTokens, titleFromFirstUser, applyContextSizes } from "./shared.ts";
 import { tokensFromUsageRecord } from "./generic.ts";
 import type { AgentAdapter } from "./types.ts";
 
@@ -13,15 +14,44 @@ const FOOTER_RE = /Tokens:\s*([\d,._]+)\s*sent,\s*([\d,._]+)\s*received\.\s*Cost
 export function aiderCandidateFiles(ctx: DiscoveryContext): string[] {
   const out: string[] = [];
   const push = (p: string) => { if (p && !out.includes(p)) out.push(p); };
-  const analytics = ctx.env.AIDER_ANALYTICS_LOG?.trim(); if (analytics) push(analytics);
-  const dataDir = ctx.env.AIDER_DATA_DIR?.trim(); if (dataDir) push(platformJoin(ctx, dataDir, "analytics.jsonl"));
+  const analytics = ctx.env.AIDER_ANALYTICS_LOG?.trim();
+  if (analytics) {
+    const expanded = expandHomePath(ctx, analytics);
+    push(/\.(jsonl?|log)$/i.test(expanded) ? expanded : platformJoin(ctx, expanded, "analytics.jsonl"));
+  }
+  const dataDir = ctx.env.AIDER_DATA_DIR?.trim();
+  if (dataDir) {
+    const expanded = expandHomePath(ctx, dataDir);
+    push(/\.(jsonl?|log)$/i.test(expanded) ? expanded : platformJoin(ctx, expanded, "analytics.jsonl"));
+  }
+  const historyEnv = ctx.env.AIDER_HISTORY_FILE?.trim(); if (historyEnv) push(expandHomePath(ctx, historyEnv));
   push(platformJoin(ctx, ctx.homedir, ".aider.chat.history.md"));
   push(platformJoin(ctx, ctx.homedir, ".aider", "analytics.jsonl"));
+  push(platformJoin(ctx, userProfileDir(ctx), ".aider.chat.history.md"));
+  push(platformJoin(ctx, userProfileDir(ctx), ".aider", "analytics.jsonl"));
+  push(platformJoin(ctx, appDataDir(ctx), "aider", "analytics.jsonl"));
+  push(platformJoin(ctx, localAppDataDir(ctx), "aider", "analytics.jsonl"));
+  push(platformJoin(ctx, macAppSupport(ctx), "aider", "analytics.jsonl"));
+  push(platformJoin(ctx, xdgConfigHome(ctx), "aider", "analytics.jsonl"));
+  if (ctx.isWsl) {
+    for (const d of wslUserDirs(ctx, [".aider.chat.history.md"])) push(d);
+    for (const d of wslUserDirs(ctx, [".aider", "analytics.jsonl"])) push(d);
+  }
   for (const d of ctx.projectDirs ?? []) push(platformJoin(ctx, d, ".aider.chat.history.md"));
   const projEnv = ctx.env.TOKENLENS_PROJECT_DIRS?.trim();
-  if (projEnv) for (const p of projEnv.split(/[;:]/).filter(Boolean)) push(platformJoin(ctx, p, ".aider.chat.history.md"));
-  for (const d of ctx.extraDirs ?? []) push(platformJoin(ctx, d, ".aider.chat.history.md"));
-  return out;
+  if (projEnv) for (const p of splitPathList(projEnv, ctx.platform)) push(platformJoin(ctx, p, ".aider.chat.history.md"));
+  for (const d of ctx.extraDirs ?? []) {
+    push(d);
+    push(platformJoin(ctx, d, ".aider.chat.history.md"));
+    push(platformJoin(ctx, d, "analytics.jsonl"));
+  }
+  const seen = new Set<string>();
+  return out.filter((p) => {
+    const key = canonicalPathKey(p);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 export function aiderConfigExists(ctx: DiscoveryContext): boolean {
@@ -29,6 +59,13 @@ export function aiderConfigExists(ctx: DiscoveryContext): boolean {
     platformJoin(ctx, ctx.homedir, ".aider.conf.yml"),
     platformJoin(ctx, ctx.homedir, ".aider.conf.yaml"),
     platformJoin(ctx, ctx.homedir, ".aider"),
+    platformJoin(ctx, userProfileDir(ctx), ".aider.conf.yml"),
+    platformJoin(ctx, userProfileDir(ctx), ".aider.conf.yaml"),
+    platformJoin(ctx, userProfileDir(ctx), ".aider"),
+    platformJoin(ctx, appDataDir(ctx), "aider"),
+    platformJoin(ctx, localAppDataDir(ctx), "aider"),
+    platformJoin(ctx, macAppSupport(ctx), "aider"),
+    platformJoin(ctx, xdgConfigHome(ctx), "aider"),
   ];
   return candidates.some((p) => existsSync(p));
 }
@@ -44,18 +81,19 @@ export function parseAiderFile(agentId: AgentId, filePath: string): { session: A
       const tokens = tokensFromUsageRecord(row) ?? tokensFromUsageRecord(asRecord(row.usage) ?? {});
       if (!tokens || tokens.total === 0) continue;
       const sid = str(row.session_id) || str(row.sessionId) || filePath.split(/[\\/]/).pop()?.replace(/\.jsonl$/i, "") || "aider";
-      const ts = (() => { const v = row.timestamp ?? row.time; const d = v ? new Date(typeof v === "number" ? v : String(v)) : new Date(0); return Number.isNaN(d.getTime()) ? new Date(0).toISOString() : d.toISOString(); })();
+      const ts = isoFromTimestamp(row.timestamp ?? row.time ?? row.created_at ?? row.createdAt) ?? new Date(0).toISOString();
       const model = str(row.model) || str(row.model_id);
       usage.push({
         id: stableRecordId({ agentId, sessionId: sid, requestId: str(row.request_id) || undefined, messageId: str(row.id) || undefined, sequenceKey: `seq-${seq}` }),
         agentId, agentName: getAgentName(agentId), sessionId: sid,
-        ...(model ? { model } : {}), timestamp: ts,
+        ...(model ? { model } : {}), ...(inferProvider(model) ? { provider: inferProvider(model) } : {}), timestamp: ts,
         inputTokens: tokens.input, outputTokens: tokens.output, cacheReadTokens: tokens.cacheRead, cacheWriteTokens: tokens.cacheWrite, reasoningTokens: tokens.reasoning, totalTokens: tokens.total,
         cost: typeof row.cost === "number" ? row.cost : undefined, accounting: "provider-reported", granularity: "request", sourcePath: filePath,
       });
       messages.push({ id: str(row.id) || `aider-${seq}`, role: "assistant", timestamp: ts, text: str(row.content ?? row.text), toolCalls: [], ...(model ? { model } : {}), tokens, estimatedCostUsd: estimateCostUsd(model || "unknown", tokens), accounting: "provider-reported" });
     }
   } else if (/\.md$/i.test(filePath)) {
+    if (isSensitivePath(filePath)) return { session: null, usage: [] };
     let text = "";
     try { text = readFileSync(filePath, "utf8"); } catch { return { session: null, usage: [] }; }
     // Split on footer lines; each footer closes a turn with real reported sent/received/cost.
@@ -65,8 +103,8 @@ export function parseAiderFile(agentId: AgentId, filePath: string): { session: A
       const m = FOOTER_RE.exec(line);
       if (m) {
         seq += 1;
-        const sent = Math.floor(Number((m[1] ?? "0").replace(/[,._]/g, m[1]!.includes(".") && !m[1]!.includes(",") ? "." : "")) || 0);
-        const recv = Math.floor(Number((m[2] ?? "0").replace(/,/g, "")) || 0);
+        const sent = parseFooterNumber(m[1]);
+        const recv = parseFooterNumber(m[2]);
         const cost = Number(m[3] ?? 0);
         const tokens = { input: sent, output: recv, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: sent + recv };
         const ts = new Date(0).toISOString();
@@ -103,7 +141,7 @@ export function parseAiderFile(agentId: AgentId, filePath: string): { session: A
 export const aiderAdapter: AgentAdapter = {
   id: "aider", name: "Aider", adapterKey: "aider", capability: "session-aggregate",
   async detect(ctx) {
-    const installed = aiderConfigExists(ctx) || aiderCandidateFiles(ctx).some((f) => existsSync(f));
+    const installed = aiderConfigExists(ctx) || aiderCandidateFiles(ctx).some((f) => existsSync(f)) || probeAgentInstallation(ctx, "aider").installed;
     if (!installed) return { agentId: "aider", installed: false, status: "not-installed", capability: "session-aggregate", detectedPaths: [] };
     let usageCount = 0; const found: string[] = [];
     for (const f of aiderCandidateFiles(ctx)) {
@@ -113,7 +151,7 @@ export const aiderAdapter: AgentAdapter = {
     return { agentId: "aider", installed: true, status: usageCount ? "active" : "detected-no-usage", capability: "session-aggregate", detectedPaths: found, ...(usageCount === 0 ? { reason: "Aider installed locally; no analytics log or chat-history token footers found (enable AIDER_ANALYTICS_LOG for token records)" } : {}) };
   },
   async discoverSources(ctx) {
-    return aiderCandidateFiles(ctx).filter((f) => existsSync(f)).map((p) => ({ path: p, canonicalPath: canonicalPathKey(p), kind: /\.md$/i.test(p) ? "markdown" as const : "jsonl" as const, origin: ctx.env.AIDER_ANALYTICS_LOG ? "env-override" as never : "linux" as never }));
+    return aiderCandidateFiles(ctx).filter((f) => existsSync(f)).map((p) => ({ path: p, canonicalPath: canonicalPathKey(p), kind: /\.md$/i.test(p) ? "markdown" as const : "jsonl" as const, origin: (ctx.env.AIDER_ANALYTICS_LOG || ctx.env.AIDER_DATA_DIR || ctx.env.AIDER_HISTORY_FILE ? "env-override" : ctx.isWsl && /^\/mnt\/[a-zA-Z]\//.test(p) ? "wsl-windows" : ctx.platform === "win32" ? "windows" : ctx.platform === "darwin" ? "macos" : "linux") as never }));
   },
   async scan(ctx, _prev) {
     const files = aiderCandidateFiles(ctx).filter((f) => { try { return statSync(f).isFile(); } catch { return false; } });
@@ -124,3 +162,11 @@ export const aiderAdapter: AgentAdapter = {
   },
 };
 export function createAiderAdapter(): AgentAdapter { return aiderAdapter; }
+
+function parseFooterNumber(value: string | undefined): number {
+  if (!value) return 0;
+  // Aider prints integer token counts, sometimes with thousands separators.
+  const cleaned = value.replace(/[,._\s]/g, "");
+  const n = Number(cleaned);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}

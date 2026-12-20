@@ -1,16 +1,17 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { AgentId, AgentSession, NormalizedUsage, SessionMessage, TokenUsage } from "@tokenlens/shared";
+import type { AgentId, AgentSession, NormalizedUsage, SessionMessage, SourceLocation, TokenUsage } from "@tokenlens/shared";
 import { getAgentName } from "@tokenlens/shared";
 import { estimateCostUsd, inferProvider } from "../pricing.ts";
 import { platformJoin, canonicalPathKey, listWslUsers, type DiscoveryContext } from "../platform/paths.ts";
-import { shouldRescanSqlite, cursorForFile } from "../scanner/watcher.ts";
+import { probeAgentInstallation } from "../platform/binary.ts";
+import { cursorForFile } from "../scanner/watcher.ts";
 import { stableRecordId } from "../scanner/dedup.ts";
 import {
   asRecord, collectFiles, cursorsForFiles, deriveFilesTouched, emptyTokens, addTokens,
   isExistingDir, isExistingFile, isoFromTimestamp, num, readJsonFile, readJsonLines,
-  str, sumMessageTokens, titleFromFirstUser, toForwardSlashes, toolFilePath, truncate,
+  str, sumMessageTokens, titleFromFirstUser, toForwardSlashes, toolFilePath, truncate, isSensitiveSqliteTable,
   applyContextSizes, makeToolCall, type Row, usageFromSessions, openReadOnlySqlite, sqliteTables, sqliteColumns,
 } from "./shared.ts";
 import type { AgentAdapter, AdapterScanResult, DetectionResult, ScanCursor } from "./types.ts";
@@ -22,10 +23,10 @@ export function tokensFromUsageRecord(u: Row): TokenUsage | undefined {
     return 0;
   };
   // common spellings
-  let input = get("input", "inputTokens", "input_tokens", "prompt_tokens", "promptTokens", "promptTokenCount", "tokensIn", "in");
+  let input = get("input", "inputTokens", "input_tokens", "inputOther", "input_other", "prompt_tokens", "promptTokens", "promptTokenCount", "tokensIn", "in");
   let output = get("output", "outputTokens", "output_tokens", "completion_tokens", "completionTokens", "completionTokenCount", "tokensOut", "out");
-  let cacheRead = get("cacheRead", "cacheReadTokens", "cache_read_input_tokens", "cache_read_tokens", "cache_read", "cached_input_tokens", "cachedContentTokenCount", "cached_tokens", "cached");
-  let cacheWrite = get("cacheWrite", "cacheWriteTokens", "cache_creation_input_tokens", "cache_write_tokens", "cache_creation", "cacheWrites", "cacheWriteTokens");
+  let cacheRead = get("cacheRead", "cacheReadTokens", "cache_read_input_tokens", "cache_read_tokens", "cache_read", "inputCacheRead", "input_cache_read", "cached_input_tokens", "cachedContentTokenCount", "cached_tokens", "cached");
+  let cacheWrite = get("cacheWrite", "cacheWriteTokens", "cache_creation_input_tokens", "cache_write_tokens", "cache_creation", "cacheWrites", "cacheWriteTokens", "inputCacheCreation", "input_cache_creation");
   let reasoning = get("reasoning", "reasoningTokens", "reasoning_tokens", "reasoning_output_tokens", "thoughts", "thought", "thinkingTokens");
   // nested cache object {read,write}
   const cache = asRecord(u.cache);
@@ -42,6 +43,31 @@ export function tokensFromUsageRecord(u: Row): TokenUsage | undefined {
   const computed = input + output + cacheRead + cacheWrite + reasoning;
   if (computed === 0 && total === 0) return undefined;
   return { input, output, reasoning, cacheRead, cacheWrite, total: computed || total };
+}
+
+/**
+ * Find the first non-zero provider-reported token object in a record or its
+ * nested `usage` / `tokens` / `metrics` / `data` / `metadata` fields. Mirrors
+ * are intentionally not summed: the first complete token object wins.
+ */
+export function tokensFromNestedRecord(value: unknown, depth = 0): TokenUsage | undefined {
+  if (depth > 5 || value === null || value === undefined) return undefined;
+  const rec = asRecord(value);
+  if (!rec) return undefined;
+  const direct = tokensFromUsageRecord(rec);
+  if (direct && direct.total > 0) return direct;
+  for (const key of [
+    "usage", "tokens", "tokenUsage", "token_usage", "tokenCounts", "token_counts",
+    "total", "totalTokens", "total_tokens", "cache",
+    "metrics", "tokenMetrics", "usageStatus", "usage_status", "data", "payload", "metadata", "metadata_json",
+    "metadataJson", "extra", "state", "result", "response", "stats",
+  ]) {
+    const nested = rec[key];
+    if (nested === undefined || nested === null) continue;
+    const found = tokensFromNestedRecord(nested, depth + 1);
+    if (found && found.total > 0) return found;
+  }
+  return undefined;
 }
 
 export function usageRecordToNormalized(args: {
@@ -108,9 +134,31 @@ export interface GenericJsonlConfig {
   adapterKey: string;
   capability?: DetectionResult["capability"];
   roots: (ctx: DiscoveryContext) => string[];
+  /** Extra existing paths that prove the agent/extension is installed even with 0 sessions. */
+  extraInstallPaths?: (ctx: DiscoveryContext) => string[];
   sessionIdFromFile?: (file: string, rows: unknown[]) => string;
   /** Optional filter: only files whose rows match (for kimi-code vs cli split). */
   fileFilter?: (file: string, rows: unknown[]) => boolean;
+}
+
+function meaningfulDataRecord(value: Row | null): Row | null {
+  if (!value) return null;
+  const keys = [
+    "role", "type", "content", "text", "body", "message", "messages", "parts",
+    "usage", "tokens", "tokenUsage", "token_usage", "input", "input_tokens",
+    "inputTokens", "inputOther", "output", "output_tokens", "outputTokens",
+    "model", "modelID", "modelId", "provider", "providerID", "timestamp", "time",
+    "createdAt", "created_at", "title", "cwd", "sessionId", "session_id",
+  ];
+  return keys.some((k) => value[k] !== undefined) ? value : null;
+}
+
+function mergeWrappedRow(row: Row, src: Row): Row {
+  const inner = asRecord(row.data) ?? asRecord(row.payload) ?? asRecord(row.event);
+  if (!inner) return src;
+  const meaningful = meaningfulDataRecord(inner);
+  if (!meaningful) return src;
+  return { ...meaningful, ...src };
 }
 
 /** Parse a JSONL/JSON file generically: any row carrying usage becomes a message+usage record. */
@@ -124,11 +172,27 @@ export function parseGenericFile(agentId: AgentId, filePath: string): { session:
     else {
       const rec = asRecord(root);
       if (!rec) return { session: null, usage: [] };
-      rows = Array.isArray(rec.messages) ? rec.messages : Array.isArray(rec.history) ? rec.history : [rec];
+      const nested = asRecord(rec.state) ?? asRecord(rec.data) ?? asRecord(rec.session);
+      const messageList = Array.isArray(rec.messages)
+        ? rec.messages
+        : Array.isArray(rec.history)
+          ? rec.history
+          : nested && Array.isArray(nested.messages)
+            ? nested.messages
+            : nested && Array.isArray(nested.history)
+              ? nested.history
+              : null;
+      rows = messageList ?? [rec];
+      const metaSource = nested ?? rec;
       // session-level meta carried on root
       rows = rows.map((r) => {
         const row = asRecord(r) ?? {};
-        return { ...row, __sessionId: str(rec.session_id ?? rec.sessionId ?? (rec as Row).id), __sessionTitle: str(rec.title), __cwd: str(rec.cwd ?? rec.projectPath ?? rec.project) };
+        return {
+          ...row,
+          __sessionId: str(metaSource.session_id ?? metaSource.sessionId ?? (metaSource as Row).id ?? rec.session_id ?? rec.sessionId ?? (rec as Row).id),
+          __sessionTitle: str(metaSource.title ?? rec.title),
+          __cwd: str(metaSource.cwd ?? metaSource.projectPath ?? metaSource.project ?? rec.cwd ?? rec.projectPath ?? rec.project),
+        };
       });
     }
   }
@@ -154,18 +218,20 @@ export function parseGenericFile(agentId: AgentId, filePath: string): { session:
     // Pi-style session header line: {type:"session", id, cwd, timestamp}
     if (!sessionId && str(row.type) === "session" && str(row.id)) sessionId = str(row.id);
     // Nested message envelope (Pi: {type:"message", message:{role,content,usage}}): unwrap for usage/content fields.
-    const src: Row = asRecord(row.message) ?? row;
+    const src: Row = mergeWrappedRow(row, asRecord(row.message) ?? row);
     if (!title) title = str(row.__sessionTitle);
-    if (!projectPath) projectPath = str(row.__cwd) || str(row.cwd) || str(src.cwd);
-    const ts: string = isoFromTimestamp(src.timestamp ?? row.timestamp ?? row.time ?? row.createdAt ?? row.created_at) ?? firstTs ?? new Date(0).toISOString();
+    if (!projectPath) projectPath = str(row.__cwd) || str(row.cwd) || str(src.cwd) || str(src.projectPath) || str(src.project_path);
+    const ts: string = isoFromTimestamp(src.timestamp ?? src.time ?? src.createdAt ?? src.created_at ?? row.timestamp ?? row.time ?? row.createdAt ?? row.created_at) ?? firstTs ?? new Date(0).toISOString();
     if (ts) { firstTs ??= ts; lastTs = ts; }
-    const usageRec = asRecord(src.usage) ?? asRecord(src.tokenUsage) ?? asRecord(src.token_usage) ?? asRecord(row.usage) ?? asRecord(row.tokenUsage) ?? src;
-    const hasUsageKeys = usageRec && ["input", "inputTokens", "input_tokens", "prompt_tokens", "tokensIn"].some((k) => typeof (usageRec as Row)[k] === "number");
-    const tokens = hasUsageKeys ? tokensFromUsageRecord(usageRec as Row) : undefined;
-    const model = str(src.model) || str(asRecord(src.model)?.id) || str(src.modelId) || str(row.model) || str(asRecord(row.model)?.id) || str(row.modelId) || str(usageRec?.model as string);
+    const usageRec = asRecord(src.usage) ?? asRecord(src.tokenUsage) ?? asRecord(src.token_usage) ?? asRecord(src.tokens)
+      ?? asRecord(row.usage) ?? asRecord(row.tokenUsage) ?? asRecord(row.token_usage) ?? asRecord(row.tokens) ?? src;
+    const tokens = tokensFromNestedRecord(usageRec) ?? tokensFromNestedRecord(src) ?? tokensFromNestedRecord(row);
+    const model = str(src.model) || str(asRecord(src.model)?.id) || str(src.modelID) || str(src.modelId) || str(row.model) || str(asRecord(row.model)?.id) || str(row.modelID) || str(row.modelId) || str(usageRec?.model as string);
     if (model && !primaryModel) primaryModel = model;
     const provider = str(src.provider) || str(src.providerID) || str(row.provider) || str(row.providerID) || str(usageRec?.provider as string) || inferProvider(model);
-    const roleRaw = str(src.role) || str(row.role) || (str(src.role) === "" && str(row.type) === "message" ? "" : str(row.type));
+    const explicitRole = str(src.role) || (typeof src.role === "string" ? src.role : "") || str(row.role);
+    const rowType = str(row.type);
+    const roleRaw = explicitRole || (rowType === "user" || rowType === "assistant" || rowType === "model" ? rowType : "");
     const isAssistant = roleRaw === "assistant" || roleRaw === "model" || (!roleRaw && (tokens !== undefined || str(src.content) || Array.isArray(src.content) || Array.isArray(row.content)));
     const text = textFromContent(src.content ?? src.text ?? src.body ?? row.content ?? row.text ?? row.body ?? (typeof row.message === "string" ? row.message : undefined));
     const toolCalls = extractToolCalls(src.content);
@@ -184,7 +250,7 @@ export function parseGenericFile(agentId: AgentId, filePath: string): { session:
       messages.push(msg);
     }
     if (tokens && tokens.total > 0) {
-      pushUsage(tokens, { messageId, requestId: str(row.request_id) || str(row.requestId) || undefined, model, provider, timestamp: ts, cost: typeof row.cost === "number" ? row.cost : typeof row.cost_usd === "number" ? row.cost_usd : typeof (usageRec as Row).cost === "number" ? (usageRec as Row).cost as number : undefined, seqKey: `seq-${seq}` });
+      pushUsage(tokens, { messageId, requestId: str(row.request_id) || str(row.requestId) || str(src.request_id) || str(src.requestId) || undefined, model, provider, timestamp: ts, cost: typeof row.cost === "number" ? row.cost : typeof row.cost_usd === "number" ? row.cost_usd : typeof (usageRec as Row).cost === "number" ? (usageRec as Row).cost as number : undefined, seqKey: `seq-${seq}` });
     }
   }
   if (!sessionId) sessionId = filePath.split(/[\\/]/).pop()?.replace(/\.(jsonl?|json)$/i, "") || `${agentId}-session`;
@@ -225,46 +291,78 @@ export function makeGenericJsonlAdapter(cfg: GenericJsonlConfig): AgentAdapter {
     id: cfg.agentId, name: getAgentName(cfg.agentId), adapterKey: cfg.adapterKey, capability,
     async detect(ctx) {
       const roots = cfg.roots(ctx).filter((r) => isExistingDir(r) || isExistingFile(r));
-      if (!roots.length) return { agentId: cfg.agentId, installed: false, status: "not-installed", capability, detectedPaths: [] };
+      const installPaths = [...new Set((cfg.extraInstallPaths?.(ctx) ?? []).filter((r) => isExistingDir(r) || isExistingFile(r)))];
+      const install = probeAgentInstallation(ctx, cfg.agentId);
+      if (!roots.length && !installPaths.length) {
+        if (install.installed) {
+          return {
+            agentId: cfg.agentId, installed: true, status: "detected-no-usage", capability, detectedPaths: [],
+            reason: "Installed locally; 0 sessions found yet",
+          };
+        }
+        return { agentId: cfg.agentId, installed: false, status: "not-installed", capability, detectedPaths: [] };
+      }
+      if (!roots.length) {
+        return {
+          agentId: cfg.agentId, installed: true, status: "detected-no-usage", capability,
+          detectedPaths: installPaths,
+          reason: "Installed locally; 0 sessions found yet",
+        };
+      }
       const files = collectFiles(roots, (p) => /\.(jsonl|json)$/i.test(p));
-      let usageCount = 0; let sessionCount = 0;
+      let usageCount = 0;
       for (const f of files.slice(0, 200)) {
         try {
-          const rows = /\.jsonl$/i.test(f) ? readJsonLines(f) : [];
+          const rows = /\.jsonl$/i.test(f) ? readJsonLines(f) : (() => { const root = readJsonFile(f); return Array.isArray(root) ? root : [root]; })();
           if (cfg.fileFilter && !cfg.fileFilter(f, rows)) continue;
           const parsed = parseGenericFile(cfg.agentId, f);
-          usageCount += parsed.usage.length; if (parsed.session) sessionCount += 1;
+          usageCount += parsed.usage.length;
           if (usageCount > 0) break;
         } catch { /* ignore */ }
       }
       return {
         agentId: cfg.agentId, installed: true,
         status: usageCount > 0 ? "active" : "detected-no-usage",
-        capability, detectedPaths: roots,
-        ...(usageCount === 0 ? { reason: files.length === 0 ? "Installed locally; 0 sessions found" : "Installed locally; no provider-reported token records in local session files" } : {}),
+        capability, detectedPaths: [...new Set([...roots, ...installPaths])],
+        ...(usageCount === 0 ? {
+          reason: files.length > 0
+            ? "Installed locally; no provider-reported token records in local session files"
+            : "Installed locally; 0 session files found yet",
+        } : {}),
       };
     },
     async discoverSources(ctx) {
-      return cfg.roots(ctx).filter((r) => isExistingDir(r) || isExistingFile(r)).map((p) => ({ path: p, canonicalPath: canonicalPathKey(p), kind: "directory" as const, origin: "linux" as never }));
+      return cfg.roots(ctx).filter((r) => isExistingDir(r) || isExistingFile(r)).map((p) => ({
+        path: p, canonicalPath: canonicalPathKey(p),
+        kind: isExistingFile(p) ? (/\.jsonl$/i.test(p) ? "jsonl" as const : "json" as const) : "directory" as const,
+        origin: pathOrigin(ctx, p),
+      }));
     },
     async scan(ctx, _previous) {
       const roots = cfg.roots(ctx).filter((r) => isExistingDir(r) || isExistingFile(r));
       const files = collectFiles(roots, (p) => /\.(jsonl|json)$/i.test(p));
-      const sessions: AgentSession[] = []; const usageRecords: NormalizedUsage[] = []; const warnings: string[] = [];
+      const sessionsById = new Map<string, AgentSession>();
+      const usageById = new Map<string, NormalizedUsage>();
+      const warnings: string[] = [];
       for (const f of files) {
         try {
           if (cfg.fileFilter) {
-            const rows = /\.jsonl$/i.test(f) ? readJsonLines(f) : [];
+            const rows = /\.jsonl$/i.test(f) ? readJsonLines(f) : (() => { const root = readJsonFile(f); return Array.isArray(root) ? root : [root]; })();
             if (!cfg.fileFilter(f, rows)) continue;
           }
           const parsed = parseGenericFile(cfg.agentId, f);
           // sourcePath already set per-file in parse; ensure usage rows point at file
           for (const u of parsed.usage) u.sourcePath = f;
-          usageRecords.push(...parsed.usage);
-          if (parsed.session) sessions.push(parsed.session);
+          for (const u of parsed.usage) if (!usageById.has(u.id)) usageById.set(u.id, u);
+          if (parsed.session) {
+            const existing = sessionsById.get(parsed.session.id);
+            if (!existing || parsed.session.messages.length > existing.messages.length || parsed.session.totalTokens.total > existing.totalTokens.total) {
+              sessionsById.set(parsed.session.id, parsed.session);
+            }
+          }
         } catch (e) { warnings.push(`${f}: ${e instanceof Error ? e.message : String(e)}`); }
       }
-      return { usageRecords, sessions, cursors: cursorsForFiles(files), warnings };
+      return { usageRecords: [...usageById.values()], sessions: [...sessionsById.values()], cursors: cursorsForFiles(files), warnings };
     },
   };
 }
@@ -279,104 +377,218 @@ export interface GenericSqliteConfig {
   messageTables?: string[];
 }
 
+export interface ParseSqliteDbOptions {
+  /**
+   * Keep rows from the session table even when no message rows and no token
+   * columns exist. Used by adapters (Devin CLI) that must report sessions
+   * honestly with 0 tokens instead of silently dropping them.
+   */
+  includeEmptySessions?: boolean;
+}
+
 /** Defensive SQLite session parser: introspects tables/columns dynamically. */
-export function parseSqliteDb(agentId: AgentId, dbPath: string): { session: AgentSession | null; sessions: AgentSession[]; usage: NormalizedUsage[] } {
+export function parseSqliteDb(agentId: AgentId, dbPath: string, options: ParseSqliteDbOptions = {}): { session: AgentSession | null; sessions: AgentSession[]; usage: NormalizedUsage[] } {
   const out: { session: AgentSession | null; sessions: AgentSession[]; usage: NormalizedUsage[] } = { session: null, sessions: [], usage: [] };
   let db: DatabaseSync;
   try { db = openReadOnlySqlite(dbPath); } catch { return out; }
   try {
     const tables = sqliteTables(db);
     const has = (n: string) => tables.includes(n);
-    // Find session table
-    const sessionTable = ["sessions", "session", "threads", "conversations"].find(has) ?? tables.find((t) => /session/i.test(t));
-    const messageTable = ["messages", "message", "conversation_messages", "events"].find(has) ?? tables.find((t) => /message|event/i.test(t) && t !== sessionTable);
+    // Find session/message tables without ever selecting credential/OAuth tables.
+    const safeTables = tables.filter((t) => !isSensitiveSqliteTable(t));
+    const sessionTable = ["sessions", "session", "threads", "conversations", "conversation", "chats"]
+      .find((name) => has(name) && !isSensitiveSqliteTable(name))
+      ?? safeTables.find((t) => /session|thread|conversation|chat/i.test(t) && !/message|part|event/i.test(t));
+    const preferredMessageTables = agentId === "devin-cli"
+      ? ["message_nodes", "messages", "message", "conversation_messages", "thread_messages", "events"]
+      : ["messages", "message", "conversation_messages", "message_nodes", "thread_messages", "events"];
+    const messageTable = preferredMessageTables
+      .find((name) => has(name) && name !== sessionTable && !isSensitiveSqliteTable(name))
+      ?? safeTables.find((t) => /message|event/i.test(t) && t !== sessionTable);
     if (!sessionTable && !messageTable) return out;
+    const quote = (name: string) => `"${name.replace(/"/g, '""')}"`;
     const selectAll = (t: string): Row[] => {
-      try { return db.prepare(`SELECT * FROM "${t.replace(/"/g, "")}"`).all() as unknown as Row[]; } catch { return []; }
+      try { return db.prepare(`SELECT * FROM ${quote(t)}`).all() as unknown as Row[]; } catch { return []; }
     };
     const sessionRows: Row[] = sessionTable ? selectAll(sessionTable) : [];
     const messageRows: Row[] = messageTable ? selectAll(messageTable) : [];
     const bySession = new Map<string, Row[]>();
     for (const m of messageRows) {
-      const sid = str(m.session_id) || str(m.sessionId) || str(m.sessionID) || str(m.thread_id) || "";
+      const sid = str(m.session_id) || str(m.sessionId) || str(m.sessionID)
+        || str(m.thread_id) || str(m.threadId) || str(m.conversation_id) || str(m.chat_id) || "";
       const arr = bySession.get(sid) ?? []; arr.push(m); bySession.set(sid, arr);
     }
+    const parseMaybeJson = (value: unknown): unknown => {
+      if (typeof value !== "string") return value;
+      const trimmed = value.trim();
+      if (!trimmed || (trimmed[0] !== "{" && trimmed[0] !== "[")) return value;
+      try { return JSON.parse(trimmed) as unknown; } catch { return value; }
+    };
+    const modelFrom = (...values: unknown[]): string => {
+      for (const value of values) {
+        if (value === undefined || value === null) continue;
+        const parsed = parseMaybeJson(value);
+        if (typeof parsed === "string" && parsed.trim()) return parsed.trim();
+        const rec = asRecord(parsed);
+        if (rec) {
+          const nested = str(rec.id) || str(rec.model) || str(rec.name) || str(rec.modelID) || str(rec.modelId);
+          if (nested) return nested;
+        }
+      }
+      return "";
+    };
+    const firstDefined = (rec: Row, keys: string[]): unknown => {
+      for (const key of keys) if (rec[key] !== undefined && rec[key] !== null && rec[key] !== "") return rec[key];
+      return undefined;
+    };
+    const timestampFrom = (rec: Row, extraKeys: string[] = []): string | null =>
+      isoFromTimestamp(firstDefined(rec, [
+        "timestamp", "time", "ts", "created_at", "createdAt", "created_timestamp", "createdTimestamp",
+        "time_created", "timeCreated", "created", "updated_at", "updatedAt", "time_updated", "last_updated",
+        ...extraKeys,
+      ]));
+    const contentFrom = (m: Row, dataRec: Row | null): string => {
+      const candidates: unknown[] = [
+        m.content, m.content_json, m.contentJson, m.content_text, m.text, m.body, m.message,
+        m.parts, m.parts_json, m.partsJson, m.message_json, m.messageJson,
+        dataRec?.content, dataRec?.text, dataRec?.body, dataRec?.parts, dataRec?.message,
+        m.metadata_json, m.metadataJson, m.metadata, m.extra, dataRec,
+      ];
+      for (const candidate of candidates) {
+        if (candidate === undefined || candidate === null) continue;
+        const text = textFromContent(parseMaybeJson(candidate));
+        if (text.trim()) return text;
+      }
+      return "";
+    };
     const buildSession = (srow: Row | null, rows: Row[], fallbackId: string): { session: AgentSession | null; usage: NormalizedUsage[] } => {
-      const sid = srow ? (str(srow.id) || str(srow.session_id) || str(srow.sessionId) || fallbackId) : fallbackId;
+      const sid = srow ? (str(srow.id) || str(srow.session_id) || str(srow.sessionId) || str(srow.thread_id) || fallbackId) : fallbackId;
       const messages: SessionMessage[] = []; const usage: NormalizedUsage[] = [];
-      let model = srow ? (str(srow.model) || str(asRecord(srow.model)?.id)) : "";
+      let model = srow ? modelFrom(srow.model, srow.modelID, srow.modelId, srow.model_name, srow.modelName) : "";
       let seq = 0;
       for (const m of rows) {
         seq += 1;
-        const tsRaw = m.timestamp ?? m.created_at ?? m.createdAt ?? m.time_created ?? m.time;
-        const ts = isoFromTimestamp(typeof tsRaw === "number" && tsRaw > 1e12 ? Math.floor(tsRaw / 1000) * 1000 : tsRaw) ?? new Date(0).toISOString();
-        const mModel = str(m.model) || model;
+        const dataRec = asRecord(parseMaybeJson(m.data))
+          ?? asRecord(parseMaybeJson(m.payload))
+          ?? asRecord(parseMaybeJson(m.metadata_json))
+          ?? asRecord(parseMaybeJson(m.metadataJson))
+          ?? asRecord(parseMaybeJson(m.metadata))
+          ?? asRecord(parseMaybeJson(m.extra))
+          ?? asRecord(parseMaybeJson(m.state));
+        const tsRaw = firstDefined(m, [
+          "timestamp", "created_at", "createdAt", "time_created", "timeCreated", "time", "ts",
+          "created_timestamp", "createdTimestamp", "updated_at", "updatedAt",
+        ]) ?? firstDefined(dataRec ?? {}, [
+          "timestamp", "created_at", "createdAt", "time_created", "time", "ts", "updated_at", "updatedAt",
+        ]);
+        const ts = isoFromTimestamp(tsRaw) ?? new Date(0).toISOString();
+        const mModel = modelFrom(
+          m.model, m.modelID, m.modelId, m.model_name, m.modelName,
+          dataRec?.model, dataRec?.modelID, dataRec?.modelId, dataRec?.model_name,
+        ) || model;
         if (mModel && !model) model = mModel;
-        const usageRec = asRecord(m.usage) ?? asRecord(m.token_usage) ?? m;
-        const tokens = tokensFromUsageRecord(usageRec as Row) ?? tokensFromUsageRecord(m);
-        // session aggregate columns on session row only handled below
-        const text = textFromContent(m.content ?? m.text ?? m.body ?? m.message);
-        const role = str(m.role) === "user" ? "user" : "assistant";
-        const mid = str(m.id) || str(m.message_id) || `msg-${seq}`;
+        const tokens = tokensFromNestedRecord(dataRec)
+          ?? tokensFromNestedRecord(m)
+          ?? tokensFromUsageRecord(m);
+        const text = contentFrom(m, dataRec);
+        const roleRaw = (str(m.role) || str(dataRec?.role) || str(m.type) || str(dataRec?.type)).toLowerCase();
+        if (roleRaw === "system" || roleRaw === "developer" || roleRaw === "synthetic" || roleRaw === "compaction") continue;
+        const role: SessionMessage["role"] = roleRaw === "user" ? "user" : "assistant";
+        const mid = str(m.id) || str(m.message_id) || str(m.messageId) || str(m.uuid) || str(dataRec?.id) || `msg-${seq}`;
         if (text || tokens) {
-          const msg: SessionMessage = { id: mid, role, timestamp: ts, text, toolCalls: extractToolCalls(m.content), ...(mModel ? { model: mModel } : {}), ...(tokens ? { tokens, estimatedCostUsd: estimateCostUsd(mModel || "unknown", tokens), accounting: "provider-reported" } : {}) };
+          const msg: SessionMessage = {
+            id: mid, role, timestamp: ts, text: truncate(text, 8000),
+            toolCalls: extractToolCalls(parseMaybeJson(m.content ?? m.content_json ?? dataRec?.content)),
+            ...(mModel ? { model: mModel } : {}),
+            ...(tokens ? { tokens, estimatedCostUsd: estimateCostUsd(mModel || "unknown", tokens), accounting: "provider-reported" } : {}),
+          };
           messages.push(msg);
         }
         if (tokens && tokens.total > 0) {
-          usage.push(usageRecordToNormalized({ agentId, sessionId: sid, messageId: mid, model: mModel || undefined, provider: str(m.provider) || undefined, timestamp: ts, tokens, sourcePath: dbPath, sequenceKey: `seq-${seq}` }));
+          usage.push(usageRecordToNormalized({
+            agentId, sessionId: sid, messageId: mid, model: mModel || undefined,
+            provider: str(m.provider) || str(m.providerID) || str(m.providerId) || str(dataRec?.provider) || str(dataRec?.providerID) || str(dataRec?.providerId) || undefined,
+            timestamp: ts, tokens, sourcePath: dbPath, sequenceKey: `seq-${seq}`,
+          }));
         }
       }
       // Session-level aggregate fallback (no per-message tokens)
       if (usage.length === 0 && srow) {
-        const aggRecord: Row = {
-          input: srow.accumulated_total_tokens ?? srow.total_tokens ?? srow.input_tokens,
-          output: srow.output_tokens, cacheRead: srow.cache_read_tokens ?? srow.cached_tokens, reasoning: srow.reasoning_tokens,
-        };
-        // accumulated_total_tokens is a TOTAL, not input: map to total only when no split available
-        const totalOnly = num(srow.accumulated_total_tokens ?? srow.total_tokens);
-        const split = tokensFromUsageRecord({ input_tokens: srow.input_tokens, output_tokens: srow.output_tokens, cache_read_tokens: srow.cache_read_tokens, reasoning_tokens: srow.reasoning_tokens });
-        const aggTokens: TokenUsage | undefined = split && split.total > 0 ? split : totalOnly > 0 ? { input: totalOnly, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: totalOnly } : undefined;
-        void aggRecord;
+        const nested = tokensFromNestedRecord(srow);
+        const split = tokensFromUsageRecord({
+          input_tokens: srow.input_tokens ?? srow.tokens_input ?? srow.prompt_tokens,
+          output_tokens: srow.output_tokens ?? srow.tokens_output ?? srow.completion_tokens,
+          cache_read_tokens: srow.cache_read_tokens ?? srow.tokens_cache_read ?? srow.cached_tokens ?? srow.cached_input_tokens,
+          cache_write_tokens: srow.cache_write_tokens ?? srow.tokens_cache_write,
+          reasoning_tokens: srow.reasoning_tokens ?? srow.tokens_reasoning,
+        });
+        const totalOnly = num(srow.accumulated_total_tokens ?? srow.total_tokens ?? srow.total ?? srow.tokens_total);
+        const aggTokens: TokenUsage | undefined =
+          nested && nested.total > 0 ? nested
+            : split && split.total > 0 ? split
+              : totalOnly > 0 ? { input: totalOnly, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: totalOnly }
+                : undefined;
         if (aggTokens) {
-          const ts = isoFromTimestamp(srow.updated_at ?? srow.updatedAt ?? srow.last_updated) ?? messages[messages.length - 1]?.timestamp ?? new Date(0).toISOString();
-          usage.push(usageRecordToNormalized({ agentId, sessionId: sid, model: model || undefined, timestamp: ts, tokens: aggTokens, sourcePath: dbPath, granularity: "session", sequenceKey: "session-total" }));
+          const ts = timestampFrom(srow) ?? messages[messages.length - 1]?.timestamp ?? new Date(0).toISOString();
+          usage.push(usageRecordToNormalized({
+            agentId, sessionId: sid, model: model || undefined, timestamp: ts, tokens: aggTokens,
+            sourcePath: dbPath, granularity: "session", sequenceKey: "session-total",
+          }));
           if (messages.length === 0) {
-            messages.push({ id: `session-${sid}`, role: "assistant", timestamp: ts, text: "", toolCalls: [], tokens: aggTokens, estimatedCostUsd: estimateCostUsd(model || "unknown", aggTokens), accounting: "provider-reported" });
+            messages.push({
+              id: `session-${sid}`, role: "assistant", timestamp: ts, text: "", toolCalls: [],
+              tokens: aggTokens, estimatedCostUsd: estimateCostUsd(model || "unknown", aggTokens), accounting: "provider-reported",
+            });
           } else {
-            // attach aggregate to totals via session totalTokens below (messages keep their own)
             const last = messages[messages.length - 1]!;
             if (!last.tokens) { last.tokens = aggTokens; last.estimatedCostUsd = estimateCostUsd(model || "unknown", aggTokens); }
           }
         }
       }
-      if (messages.length === 0 && usage.length === 0) return { session: null, usage: [] };
+      if (messages.length === 0 && usage.length === 0 && !(options.includeEmptySessions && srow)) {
+        return { session: null, usage: [] };
+      }
       applyContextSizes(messages);
-      const projectPath = srow ? (str(srow.cwd) || str(srow.project_path) || str(srow.projectPath) || str(srow.working_directory) || str(srow.directory)) : "";
-      const totalTokens = usage.length && messages.every((m) => !m.tokens) ? usage.reduce((a, u) => ({ input: a.input + u.inputTokens, output: a.output + u.outputTokens, reasoning: a.reasoning + u.reasoningTokens, cacheRead: a.cacheRead + u.cacheReadTokens, cacheWrite: a.cacheWrite + u.cacheWriteTokens, total: a.total + u.totalTokens }), emptyTokens()) : sumMessageTokens(messages);
+      const projectPath = srow ? (
+        str(srow.cwd) || str(srow.project_path) || str(srow.projectPath)
+        || str(srow.working_directory) || str(srow.workingDirectory) || str(srow.working_dir)
+        || str(srow.directory) || str(srow.worktree) || str(srow.root_path) || str(srow.rootPath)
+      ) : "";
+      const totalTokens = usage.length
+        ? usage.reduce((a, u) => ({
+            input: a.input + u.inputTokens, output: a.output + u.outputTokens, reasoning: a.reasoning + u.reasoningTokens,
+            cacheRead: a.cacheRead + u.cacheReadTokens, cacheWrite: a.cacheWrite + u.cacheWriteTokens, total: a.total + u.totalTokens,
+          }), emptyTokens())
+        : sumMessageTokens(messages);
+      const created = srow ? timestampFrom(srow) : null;
+      const updated = srow ? timestampFrom(srow, ["updated_at", "updatedAt", "time_updated", "last_updated", "finished_at", "finishedAt"]) : null;
       const session: AgentSession = {
         id: sid, agent: agentId,
-        title: (srow ? (str(srow.title) || str(srow.name)) : "") || titleFromFirstUser(messages),
+        title: (srow ? (str(srow.title) || str(srow.name) || str(srow.summary) || str(srow.subject) || str(srow.thread_title)) : "")
+          || titleFromFirstUser(messages),
         projectPath: toForwardSlashes(projectPath),
-        startedAt: messages[0]?.timestamp ?? new Date(0).toISOString(),
-        updatedAt: messages[messages.length - 1]?.timestamp ?? messages[0]?.timestamp ?? new Date(0).toISOString(),
+        startedAt: created ?? messages[0]?.timestamp ?? new Date(0).toISOString(),
+        updatedAt: updated ?? messages[messages.length - 1]?.timestamp ?? created ?? messages[0]?.timestamp ?? new Date(0).toISOString(),
         primaryModel: model || messages.find((m) => m.model)?.model || "unknown",
         ...(inferProvider(model) ? { provider: inferProvider(model) } : {}),
         accounting: "provider-reported", totalTokens,
-        estimatedCostUsd: messages.reduce((s2, m) => s2 + (m.estimatedCostUsd ?? 0), 0) || usage.reduce((s2, u) => s2 + (u.cost ?? 0), 0),
+        estimatedCostUsd: typeof srow?.cost === "number" && srow.cost > 0
+          ? srow.cost
+          : messages.reduce((s2, m) => s2 + (m.estimatedCostUsd ?? 0), 0) || usage.reduce((s2, u) => s2 + (u.cost ?? 0), 0),
         filesTouched: deriveFilesTouched(messages), messages,
       };
       return { session, usage };
     };
     if (sessionRows.length) {
       for (const srow of sessionRows) {
-        const sid = str(srow.id) || str(srow.session_id) || "";
-        const rows = bySession.get(sid) ?? [];
+        const sid = str(srow.id) || str(srow.session_id) || str(srow.sessionId) || str(srow.thread_id) || "";
+        const rows = bySession.get(sid) ?? (sessionRows.length === 1 ? bySession.get("") ?? [] : []);
         const { session, usage } = buildSession(srow, rows, sid || "session");
         if (session) out.sessions.push(session);
         out.usage.push(...usage);
       }
       // orphan messages not tied to a session row
-      const known = new Set(sessionRows.map((r) => str(r.id) || str(r.session_id)));
+      const known = new Set(sessionRows.map((r) => str(r.id) || str(r.session_id) || str(r.sessionId) || str(r.thread_id)));
       for (const [sid, rows] of bySession) {
         if (!sid || known.has(sid)) continue;
         const { session, usage } = buildSession(null, rows, sid);
@@ -395,38 +607,60 @@ export function parseSqliteDb(agentId: AgentId, dbPath: string): { session: Agen
   }
 }
 
+export function pathOrigin(ctx: DiscoveryContext, p: string, envOverride = false): SourceLocation["origin"] {
+  if (envOverride) return "env-override";
+  if (ctx.isWsl && /^\/mnt\/[a-zA-Z]\//.test(p)) return "wsl-windows";
+  if (ctx.platform === "win32") return "windows";
+  if (ctx.platform === "darwin") return "macos";
+  return "linux";
+}
+
 export function makeGenericSqliteAdapter(cfg: GenericSqliteConfig): AgentAdapter {
   const capability = cfg.capability ?? "session-aggregate";
   return {
     id: cfg.agentId, name: getAgentName(cfg.agentId), adapterKey: cfg.adapterKey, capability,
     async detect(ctx) {
       const paths = cfg.dbPaths(ctx).filter((p) => isExistingFile(p));
-      if (!paths.length) return { agentId: cfg.agentId, installed: false, status: "not-installed", capability, detectedPaths: [] };
+      const install = probeAgentInstallation(ctx, cfg.agentId);
+      if (!paths.length) {
+        if (install.installed) {
+          return {
+            agentId: cfg.agentId, installed: true, status: "detected-no-usage", capability, detectedPaths: [],
+            reason: "Installed locally; no session database found yet",
+          };
+        }
+        return { agentId: cfg.agentId, installed: false, status: "not-installed", capability, detectedPaths: [] };
+      }
       let usageCount = 0;
       for (const p of paths) { try { usageCount += parseSqliteDb(cfg.agentId, p).usage.length; } catch { /* ignore */ } if (usageCount) break; }
       return { agentId: cfg.agentId, installed: true, status: usageCount ? "active" : "detected-no-usage", capability, detectedPaths: paths, ...(usageCount === 0 ? { reason: "Installed locally; no trustworthy local token records in session database" } : {}) };
     },
     async discoverSources(ctx) {
-      return cfg.dbPaths(ctx).filter((p) => isExistingFile(p)).map((p) => ({ path: p, canonicalPath: canonicalPathKey(p), kind: "sqlite" as const, origin: "linux" as never }));
+      return cfg.dbPaths(ctx).filter((p) => isExistingFile(p)).map((p) => ({
+        path: p, canonicalPath: canonicalPathKey(p), kind: "sqlite" as const,
+        origin: pathOrigin(ctx, p, Boolean(ctx.env.ZED_DATA_DIR || ctx.env.GOOSE_SQLITE_DB || ctx.env.GOOSE_PATH_ROOT)),
+      }));
     },
-    async scan(ctx, previousCursors) {
+    async scan(ctx, _previous) {
       const paths = cfg.dbPaths(ctx).filter((p) => isExistingFile(p));
-      const sessions: AgentSession[] = []; const usageRecords: NormalizedUsage[] = []; const warnings: string[] = [];
+      const sessionsById = new Map<string, AgentSession>();
+      const usageById = new Map<string, NormalizedUsage>();
       const cursors: Record<string, ScanCursor> = {};
+      const warnings: string[] = [];
       for (const p of paths) {
-        const prev = previousCursors?.[canonicalPathKey(p)];
-        if (prev && !shouldRescanSqlite(p, prev)) {
-          // unchanged: still return cached cursor; records are already in IndexDb (registry dedups)
-          cursors[canonicalPathKey(p)] = prev;
-          continue;
-        }
         try {
           const parsed = parseSqliteDb(cfg.agentId, p);
-          sessions.push(...parsed.sessions); usageRecords.push(...parsed.usage);
+          for (const s of parsed.sessions) {
+            const existing = sessionsById.get(s.id);
+            if (!existing || s.messages.length > existing.messages.length || s.totalTokens.total > existing.totalTokens.total) {
+              sessionsById.set(s.id, s);
+            }
+          }
+          for (const u of parsed.usage) if (!usageById.has(u.id)) usageById.set(u.id, u);
           cursors[canonicalPathKey(p)] = cursorForFile(p);
         } catch (e) { warnings.push(`${p}: ${e instanceof Error ? e.message : String(e)}`); }
       }
-      return { usageRecords, sessions, cursors, warnings };
+      return { usageRecords: [...usageById.values()], sessions: [...sessionsById.values()], cursors, warnings };
     },
   };
 }
@@ -437,21 +671,49 @@ export function detectionOnlyAdapter(agentId: AgentId, opts: {
   paths: (ctx: DiscoveryContext) => string[];
   cloudOnly?: boolean;
   reasonInstalled?: string;
+  reasonUnavailable?: string;
 }): AgentAdapter {
   const capability = opts.capability ?? "detection-only";
   return {
     id: agentId, name: getAgentName(agentId), adapterKey: opts.adapterKey, capability,
     async detect(ctx) {
       if (opts.cloudOnly) {
-        const found = opts.paths(ctx).filter((p) => isExistingDir(p) || isExistingFile(p));
-        if (found.length) return { agentId, installed: true, status: "detected-no-usage", capability, detectedPaths: found, reason: opts.reasonInstalled ?? "Installed locally; cloud-side billing only (no local token ledger)" };
-        return { agentId, installed: false, status: "cloud-only", capability, detectedPaths: [], reason: "Cloud/web-only product; no local token ledger (never scraped)" };
+        const foundByPath = opts.paths(ctx).filter((p) => isExistingDir(p) || isExistingFile(p));
+        const install = probeAgentInstallation(ctx, agentId);
+        const found = [...new Set([
+          ...foundByPath,
+          ...(install.executable ? [install.executable] : []),
+          ...(install.desktopApp ? [install.desktopApp] : []),
+        ])];
+        const installed = found.length > 0;
+        // Cloud-only products never leave this status even when a local CLI
+        // shim exists (for example @google/jules): they still expose no local
+        // token ledger, so they cannot become active/have fabricated tokens.
+        return {
+          agentId,
+          installed,
+          status: "cloud-only",
+          capability,
+          detectedPaths: found,
+          reason: installed
+            ? (opts.reasonInstalled ?? "Installed (cloud-backed) — runs in browser/cloud; no local token file on disk")
+            : (opts.reasonUnavailable ?? "Runs in browser/cloud — no local token file on disk"),
+        };
       }
       const found = opts.paths(ctx).filter((p) => isExistingDir(p) || isExistingFile(p));
-      return { agentId, installed: found.length > 0, status: found.length ? "detected-no-usage" : "not-installed", capability, detectedPaths: found, ...(found.length ? { reason: opts.reasonInstalled ?? "Installed locally; usage unavailable from local storage (no trustworthy token ledger)" } : {}) };
+      const install = probeAgentInstallation(ctx, agentId);
+      const installed = found.length > 0 || install.installed;
+      return {
+        agentId, installed, status: installed ? "detected-no-usage" : "not-installed", capability, detectedPaths: found,
+        ...(installed ? { reason: opts.reasonInstalled ?? "Installed locally; usage unavailable from local storage (no trustworthy token ledger)" } : {}),
+      };
     },
     async discoverSources(ctx) {
-      return opts.paths(ctx).filter((p) => isExistingDir(p) || isExistingFile(p)).map((p) => ({ path: p, canonicalPath: canonicalPathKey(p), kind: "directory" as const, origin: "linux" as never }));
+      return opts.paths(ctx).filter((p) => isExistingDir(p) || isExistingFile(p)).map((p) => ({
+        path: p, canonicalPath: canonicalPathKey(p),
+        kind: isExistingFile(p) ? "json" as const : "directory" as const,
+        origin: pathOrigin(ctx, p),
+      }));
     },
     async scan() { return { usageRecords: [], sessions: [], cursors: {}, warnings: [] }; },
   };

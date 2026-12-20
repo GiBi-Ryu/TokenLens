@@ -1,5 +1,5 @@
 import type { AgentId, AgentSession, DetectionResult, NormalizedUsage } from "@tokenlens/shared";
-import { SUPPORTED_AGENTS, getAgentSpec, normalizeLegacyAgentId } from "@tokenlens/shared";
+import { SUPPORTED_AGENTS, getAgentSpec, normalizeLegacyAgentId, isCloudOnlyAgent, cloudOnlyAgentDetail } from "@tokenlens/shared";
 import { isExistingDir, isExistingFile } from "./shared.ts";
 import { discoverClaudeDirs, listClaudeSessions, claudeAdapter, type ClaudeListOptions } from "./claude.ts";
 import { discoverCodexDirs, listCodexSessions, codexCliAdapter, codexDesktopAdapter, type CodexListOptions } from "./codex.ts";
@@ -114,21 +114,17 @@ export const ALL_ADAPTERS = AGENTS;
 export const ADAPTERS = AGENTS;
 
 export function getAdapter(agentId: string): AgentAdapter | undefined {
-  const { normalizeLegacyAgentId } = { normalizeLegacyAgentId: (id: string) => {
-    const map: Record<string, string> = { claude: "claude-code", codex: "codex-cli", gemini: "gemini-cli" };
-    return map[id] ?? id;
-  } };
-  return byId.get(normalizeLegacyAgentId(agentId));
+  return byId.get(normalizeLegacyAgentId(agentId) ?? agentId);
 }
 
 /** Ensure every SUPPORTED_AGENT has an adapter (detection-only fallback generated on the fly). */
 function ensureAdapters(): AgentAdapter[] {
   const missing = SUPPORTED_AGENTS.filter((s) => !byId.has(s.id));
   for (const spec of missing) {
-    const isCloud = spec.category === "cloud" || spec.id === "devin" || spec.id === "jules";
+    const isCloud = isCloudOnlyAgent(spec.id);
     register({
       id: spec.id, name: spec.name, adapterKey: spec.adapter, capability: "detection-only",
-      async detect() { return { agentId: spec.id, installed: false, status: isCloud ? "cloud-only" : "not-installed", capability: "detection-only", detectedPaths: [], ...(isCloud ? { reason: "Cloud/web-only product; no local token ledger" } : {}) }; },
+      async detect() { return { agentId: spec.id, installed: false, status: isCloud ? "cloud-only" : "not-installed", capability: "detection-only", detectedPaths: [], ...(isCloud ? { reason: cloudOnlyAgentDetail(spec.id) } : {}) }; },
       async discoverSources() { return []; },
       async scan() { return { usageRecords: [], sessions: [], cursors: {}, warnings: [] }; },
     } as AgentAdapter);
@@ -196,8 +192,63 @@ export async function scanAllAdapters(
     Object.assign(cursors, result.cursors);
     warnings.push(...result.warnings.map((w) => `${adapter.id}: ${w}`));
   }
-  const usageRecords = deduplicateUsage(allUsage.map((u) => ({ ...u, sourcePath: u.sourcePath ? canonicalPathKey(u.sourcePath) === u.sourcePath ? u.sourcePath : u.sourcePath : u.sourcePath })));
-  const sessions = deduplicateSessions(allSessions);
+  // Kilo Code v7+ and Kilo CLI share the same OpenCode-derived `kilo.db`.
+  // Keep the shared database attributed to `kilo-cli` (the package owner)
+  // so the same session/message is never counted twice when both adapters run.
+  const sharedUsageKey = (u: NormalizedUsage): string =>
+    `${canonicalPathKey(u.sourcePath)}|${u.sessionId}|${u.requestId ?? ""}|${u.messageId ?? ""}|${u.timestamp}|${u.totalTokens}`;
+  const kiloCliSourceKeys = new Set(
+    allUsage
+      .filter((u) => u.agentId === "kilo-cli" && Boolean(u.sourcePath))
+      .map((u) => canonicalPathKey(u.sourcePath)),
+  );
+  const kiloCliDbKeys = new Set(
+    allUsage
+      .filter((u) => u.agentId === "kilo-cli" && Boolean(u.sourcePath) && kiloCliSourceKeys.has(canonicalPathKey(u.sourcePath)))
+      .map(sharedUsageKey),
+  );
+  const droppedKiloCodeSessionIds = new Set<string>();
+  const dedupedUsage = allUsage.filter((u) => {
+    if (
+      u.agentId === "kilo-code"
+      && Boolean(u.sourcePath)
+      && kiloCliSourceKeys.has(canonicalPathKey(u.sourcePath))
+      && kiloCliDbKeys.has(sharedUsageKey(u))
+    ) {
+      droppedKiloCodeSessionIds.add(u.sessionId);
+      return false;
+    }
+    return true;
+  });
+  // Also dedupe tokenless shared-db sessions: if a session id appears under
+  // both kilo-cli and kilo-code, keep the kilo-cli copy.
+  const kiloCliSessionIds = new Set(allSessions.filter((s) => s.agent === "kilo-cli").map((s) => s.id));
+  const sharedKiloDbPresent = detections.some(
+    (d) => d.agentId === "kilo-cli" && d.detectedPaths.some((p) => kiloCliSourceKeys.has(canonicalPathKey(p)) || /kilo(?:-desktop)?\.db$/i.test(p)),
+  );
+  if (sharedKiloDbPresent) {
+    for (const s of allSessions) {
+      if (s.agent === "kilo-code" && kiloCliSessionIds.has(s.id)) droppedKiloCodeSessionIds.add(s.id);
+    }
+  }
+  const dedupedSessions = allSessions.filter(
+    (s) => !(s.agent === "kilo-code" && droppedKiloCodeSessionIds.has(s.id)),
+  );
+  if (kiloCliDbKeys.size > 0) {
+    const kiloCodeUsage = dedupedUsage.filter((u) => u.agentId === "kilo-code").length;
+    if (kiloCodeUsage === 0) {
+      const idx = detections.findIndex((d) => d.agentId === "kilo-code");
+      if (idx >= 0 && detections[idx]!.status === "active") {
+        detections[idx] = {
+          ...detections[idx]!,
+          status: "detected-no-usage",
+          reason: "Kilo Code v7 shared kilo.db sessions are attributed to kilo-cli to prevent double-counting",
+        };
+      }
+    }
+  }
+  const usageRecords = deduplicateUsage(dedupedUsage);
+  const sessions = deduplicateSessions(dedupedSessions);
   // Backfill usage sourcePath canonical-ish already; keep original readable path in records (IndexDb stores as-is)
   const disabledSources: SourceStatus[] = detections
     .filter((d) => d.disabled)

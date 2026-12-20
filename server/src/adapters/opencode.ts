@@ -3,12 +3,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
+  AgentId,
   AgentSession,
   SessionMessage,
   TokenUsage,
   ToolCall,
 } from "@tokenlens/shared";
 import { estimateCostUsd } from "../pricing.ts";
+import { probeAgentInstallation } from "../platform/binary.ts";
 
 /**
  * OpenCode adapter (read-only).
@@ -41,6 +43,8 @@ export interface OpenCodeDiscoveryOptions {
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
   usersRootDir?: string;
+  isWsl?: boolean;
+  platform?: NodeJS.Platform;
 }
 
 export type OpenCodeDbSource = "env-override" | "linux" | "wsl-windows";
@@ -69,6 +73,15 @@ function isExistingFile(path: string): boolean {
   }
 }
 
+function isExistingDirOrFile(path: string): boolean {
+  try {
+    const st = statSync(path);
+    return st.isFile() || st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Candidates from `$TOKENLENS_DIR` / `$OPENCODE_DATA`, in that order. Each
  * value may point at the db file itself or at a directory containing it
@@ -78,6 +91,21 @@ export function envOverrideOpenCodeDbCandidates(
   env: NodeJS.ProcessEnv = process.env,
 ): string[] {
   const candidates: string[] = [];
+  const sqliteDb = env.OPENCODE_SQLITE_DB?.trim();
+  if (sqliteDb) {
+    const derived = sqliteDb.endsWith(".db")
+      ? [sqliteDb]
+      : [join(sqliteDb, "opencode.db"), join(sqliteDb, "opencode", "opencode.db")];
+    for (const candidate of derived) if (!candidates.includes(candidate)) candidates.push(candidate);
+  }
+  const storageRoot = env.OPENCODE_STORAGE_ROOT?.trim();
+  if (storageRoot) {
+    const derived = [
+      join(storageRoot, "opencode.db"),
+      join(storageRoot, "opencode", "opencode.db"),
+    ];
+    for (const candidate of derived) if (!candidates.includes(candidate)) candidates.push(candidate);
+  }
   for (const key of ["TOKENLENS_DIR", "OPENCODE_DATA"] as const) {
     const value = env[key]?.trim();
     if (!value) continue;
@@ -142,6 +170,9 @@ export function discoverOpenCodeDb(
 ): OpenCodeDbDiscovery {
   const candidatesChecked: string[] = [];
   const env = options.env ?? process.env;
+  const wsl = options.isWsl ?? (options.homeDir === undefined && options.usersRootDir === undefined
+    ? detectWsl(env as Record<string, string | undefined>)
+    : isWslEnvironment(env));
 
   for (const candidate of envOverrideOpenCodeDbCandidates(env)) {
     candidatesChecked.push(candidate);
@@ -167,7 +198,7 @@ export function discoverOpenCodeDb(
     }
   }
 
-  if (isWslEnvironment(env)) {
+  if (wsl) {
     for (const candidate of wslWindowsOpenCodeDbCandidates(options)) {
       candidatesChecked.push(candidate);
       if (isExistingFile(candidate)) {
@@ -196,16 +227,21 @@ export const findOpenCodeDatabase = findOpenCodeDbPath;
 
 // --- Expanded 9-source + multi-channel + legacy JSON discovery ---
 import { existsSync, readFileSync as _rfs, readdirSync as _rds } from "node:fs";
-import { opencodeDataDirs as _ocDirs, createDiscoveryContext, canonicalPathKey as _ckOC, platformJoin as _pj } from "../platform/paths.ts";
-import { collectFiles as _collectOC, readJsonFile as _readJson, usageFromSessions as _usageOC, cursorsForFiles as _cursorsOC, asRecord as _asRecOC, str as _strOC, num as _numOC } from "./shared.ts";
+import { opencodeDataDirs as _ocDirs, createDiscoveryContext, canonicalPathKey as _ckOC, platformJoin as _pj, detectWsl } from "../platform/paths.ts";
+import { collectFiles as _collectOC, readJsonFile as _readJson, usageFromSessions as _usageOC, cursorsForFiles as _cursorsOC, asRecord as _asRecOC, str as _strOC, num as _numOC, openReadOnlySqlite } from "./shared.ts";
 import type { DiscoveryContext as _DCtxOC } from "../platform/paths.ts";
 
 function optsToCtx(options: OpenCodeDiscoveryOptions = {}): _DCtxOC {
+  const env = options.env ?? process.env;
+  const wsl = options.isWsl ?? (options.homeDir === undefined && options.usersRootDir === undefined
+    ? detectWsl(env as Record<string, string | undefined>)
+    : isWslEnvironment(env));
   return createDiscoveryContext({
+    platform: options.platform ?? process.platform,
     ...(options.homeDir ? { homedir: options.homeDir } : {}),
-    ...(options.env ? { env: options.env as Record<string, string | undefined> } : {}),
+    ...(options.env ? { env: env as Record<string, string | undefined> } : {}),
     ...(options.usersRootDir ? { wslUsersRoot: options.usersRootDir } : {}),
-    isWsl: isWslEnvironment(options.env ?? process.env),
+    isWsl: wsl,
   });
 }
 
@@ -246,11 +282,15 @@ export function discoverOpenCodeDbs(options: OpenCodeDiscoveryOptions = {}): str
 export function listLegacyOpenCodeJsonSessions(options: OpenCodeDiscoveryOptions = {}): AgentSession[] {
   const sessions: AgentSession[] = [];
   for (const dir of opencodeAllDataDirs(options)) {
-    const storage = _pj(optsToCtx(options), dir, "storage");
-    if (!existsSync(storage)) continue;
+    const ctx = optsToCtx(options);
+    const storageCandidates = /[/\\]storage[/\\]?$/i.test(dir)
+      ? [dir]
+      : [_pj(ctx, dir, "storage"), dir];
+    const storage = storageCandidates.find((candidate) => existsSync(candidate));
+    if (!storage) continue;
     // session files anywhere under storage/session
-    const sessionFiles = _collectOC([_pj(optsToCtx(options), storage, "session")], (p) => p.endsWith(".json"));
-    const messageFiles = _collectOC([_pj(optsToCtx(options), storage, "message")], (p) => p.endsWith(".json"));
+    const sessionFiles = _collectOC([_pj(ctx, storage, "session")], (p) => p.endsWith(".json"));
+    const messageFiles = _collectOC([_pj(ctx, storage, "message")], (p) => p.endsWith(".json"));
     // group messages by sessionID field if present
     const bySession = new Map<string, unknown[]>();
     for (const mf of messageFiles) {
@@ -285,7 +325,7 @@ export function listLegacyOpenCodeJsonSessions(options: OpenCodeDiscoveryOptions
         const text = typeof m.content === "string" ? m.content : _strOC(m.text) || _strOC(Array.isArray(m.content) ? _asRecOC(m.content[0])?.text : undefined);
         const msg: SessionMessage = {
           id: _strOC(m.id) || `legacy-${messages.length}`,
-          role, timestamp: (() => { const v = m.time_created ?? m.timestamp ?? m.createdAt; return typeof v === "number" ? new Date(v).toISOString() : _strOC(v) || new Date(0).toISOString(); })(),
+          role, timestamp: isoFromTimestamp(m.time_created ?? m.timestamp ?? m.createdAt),
           text, toolCalls: [],
           ...(tokens && tokens.total > 0 ? { tokens } : {}),
         };
@@ -297,7 +337,7 @@ export function listLegacyOpenCodeJsonSessions(options: OpenCodeDiscoveryOptions
       sessions.push({
         id: sid, agent: "opencode",
         title: _strOC(rec.title) || _strOC(rec.name) || "OpenCode (legacy JSON)",
-        projectPath: _strOC(rec.directory) || _strOC(rec.projectPath) || _strOC(rec.cwd) || "",
+        projectPath: toForwardSlashes(_strOC(rec.directory) || _strOC(rec.projectPath) || _strOC(rec.cwd) || ""),
         startedAt: messages[0]!.timestamp, updatedAt: messages[messages.length - 1]!.timestamp,
         primaryModel: _strOC(_asRecOC(rec.model)?.id) || _strOC(rec.model) || messages.find((m) => m.tokens)?.model || "unknown",
         totalTokens: total,
@@ -330,7 +370,7 @@ export function openOpenCodeDbReadOnly(dbPath?: string): DatabaseSync {
     if (!isExistingFile(dbPath)) {
       throw new Error(`OpenCode database not found at ${dbPath}`);
     }
-    return new DatabaseSync(dbPath, { readOnly: true, timeout: OPENCODE_DB_TIMEOUT_MS });
+    return openReadOnlySqlite(dbPath);
   }
   const discovery = discoverOpenCodeDb();
   if (!discovery.dbPath) {
@@ -338,7 +378,7 @@ export function openOpenCodeDbReadOnly(dbPath?: string): DatabaseSync {
       `OpenCode database not found. Checked: ${discovery.candidatesChecked.join(", ") || "(no candidates)"}`,
     );
   }
-  return new DatabaseSync(discovery.dbPath, { readOnly: true, timeout: OPENCODE_DB_TIMEOUT_MS });
+  return openReadOnlySqlite(discovery.dbPath);
 }
 
 type Row = Record<string, unknown>;
@@ -369,11 +409,15 @@ function num(value: unknown): number {
 
 function isoFromTimestamp(value: unknown): string {
   if (typeof value === "number" && value > 0) {
-    const date = new Date(value);
+    const date = new Date(value < 1e12 ? value * 1000 : value);
     if (!Number.isNaN(date.getTime())) return date.toISOString();
   }
   if (typeof value === "string" && value.length > 0) {
-    const parsed = new Date(value);
+    const trimmed = value.trim();
+    const numeric = /^\d{10,16}$/.test(trimmed) ? Number(trimmed) : NaN;
+    const parsed = Number.isFinite(numeric)
+      ? new Date(numeric < 1e12 ? numeric * 1000 : numeric)
+      : new Date(value);
     if (!Number.isNaN(parsed.getTime())) return parsed.toISOString();
   }
   return new Date(0).toISOString();
@@ -522,6 +566,8 @@ function joinPartTexts(parts: Row[], type: string): string {
 
 export interface ListOpenCodeSessionsOptions extends OpenCodeDiscoveryOptions {
   dbPath?: string;
+  /** Product id to attribute parsed rows to (default: opencode). */
+  agentId?: AgentId;
   limit?: number;
   /** Include child/subagent sessions (rows with `parent_id` set). Default: skip them. */
   includeChildSessions?: boolean;
@@ -566,6 +612,7 @@ export function listOpenCodeSessions(
 ): AgentSession[] {
   const dbPath = options.dbPath ?? findOpenCodeDbPath(options);
   if (!dbPath) return [];
+  const agentId: AgentId = options.agentId ?? "opencode";
   const db = openOpenCodeDbReadOnly(dbPath);
   try {
     const tables = tableNames(db);
@@ -620,6 +667,7 @@ export function listOpenCodeSessions(
       : sessionRows.filter((row) => !isChildSessionRow(row));
     return visibleRows.map((sessionRow) =>
       mapSession(db, sessionRow, {
+        agentId,
         schemaVersion: useV2 ? 2 : 1,
         messageTable,
         partTable,
@@ -651,6 +699,7 @@ export function getOpenCodeSessionById(
 }
 
 interface MapSessionContext {
+  agentId: AgentId;
   schemaVersion: 1 | 2;
   messageTable: string;
   partTable: string;
@@ -754,7 +803,7 @@ function mapSession(
 
   return {
     id: sessionId,
-    agent: "opencode",
+    agent: ctx.agentId,
     title: str(row.title) || str(row.slug) || "Untitled session",
     projectPath,
     startedAt: isoFromTimestamp(row.time_created ?? row.time_updated),
@@ -914,16 +963,21 @@ import type { AgentAdapter, AdapterScanResult, DiscoveryContext } from "./types.
 export const opencodeAdapter: AgentAdapter = {
   id: "opencode", name: "OpenCode", adapterKey: "opencode-sqlite", capability: "full-replay-and-tokens",
   async detect(ctx) {
-    const opts: OpenCodeDiscoveryOptions = { homeDir: ctx.homedir, env: ctx.env as NodeJS.ProcessEnv, usersRootDir: ctx.wslUsersRoot };
+    const opts: OpenCodeDiscoveryOptions = { homeDir: ctx.homedir, env: ctx.env as NodeJS.ProcessEnv, usersRootDir: ctx.wslUsersRoot, isWsl: ctx.isWsl, platform: ctx.platform };
     const dbs = discoverOpenCodeDbs(opts);
     const legacy = listLegacyOpenCodeJsonSessions(opts);
     const hasAny = dbs.length > 0 || legacy.length > 0;
     const sessions = hasAny ? listAllOpenCodeSessions(opts) : [];
     const usage = _usageOC(sessions);
-    return { agentId: "opencode", installed: hasAny, status: !hasAny ? "not-installed" : usage.length ? "active" : "detected-no-usage", capability: "full-replay-and-tokens", detectedPaths: dbs, ...(hasAny && !usage.length ? { reason: "OpenCode storage found; 0 sessions with provider-reported tokens" } : {}) };
+    const install = probeAgentInstallation(ctx, "opencode");
+    if (!hasAny && install.installed) {
+      return { agentId: "opencode", installed: true, status: "detected-no-usage", capability: "full-replay-and-tokens", detectedPaths: [], reason: "OpenCode CLI/desktop installed; 0 local sessions found yet" };
+    }
+    const legacyDirs = legacy.length ? opencodeAllDataDirs(opts).filter((d) => isExistingDirOrFile(d)) : [];
+    return { agentId: "opencode", installed: hasAny || install.installed, status: !hasAny ? "not-installed" : usage.length ? "active" : "detected-no-usage", capability: "full-replay-and-tokens", detectedPaths: [...new Set([...dbs, ...legacyDirs])], ...(hasAny && !usage.length ? { reason: "OpenCode storage found; 0 sessions with provider-reported tokens" } : {}) };
   },
   async discoverSources(ctx) {
-    const opts: OpenCodeDiscoveryOptions = { homeDir: ctx.homedir, env: ctx.env as NodeJS.ProcessEnv, usersRootDir: ctx.wslUsersRoot };
+    const opts: OpenCodeDiscoveryOptions = { homeDir: ctx.homedir, env: ctx.env as NodeJS.ProcessEnv, usersRootDir: ctx.wslUsersRoot, isWsl: ctx.isWsl, platform: ctx.platform };
     return discoverOpenCodeDbs(opts).map((p) => {
       const ch = /opencode-([^/]+)\.db$/i.exec(p.replace(/\\/g, "/"))?.[1];
       return { path: p, canonicalPath: _ckOC(p), kind: "sqlite" as const, origin: (ctx.env.OPENCODE_DB?.trim() === p || ctx.env.TOKENLENS_DIR ? "env-override" : ctx.isWsl && p.startsWith("/mnt/") ? "wsl-windows" : ctx.platform === "darwin" ? "macos" : ctx.platform === "win32" ? "windows" : "linux") as never, ...(ch ? { channel: ch } : {}) };
@@ -931,7 +985,7 @@ export const opencodeAdapter: AgentAdapter = {
   },
   async scan(ctx, previousCursors) {
     void previousCursors;
-    const opts: OpenCodeDiscoveryOptions = { homeDir: ctx.homedir, env: ctx.env as NodeJS.ProcessEnv, usersRootDir: ctx.wslUsersRoot };
+    const opts: OpenCodeDiscoveryOptions = { homeDir: ctx.homedir, env: ctx.env as NodeJS.ProcessEnv, usersRootDir: ctx.wslUsersRoot, isWsl: ctx.isWsl, platform: ctx.platform };
     const dbs = discoverOpenCodeDbs(opts);
     const sessions = listAllOpenCodeSessions(opts);
     return { usageRecords: _usageOC(sessions, () => dbs[0] ?? ""), sessions, cursors: _cursorsOC(dbs), warnings: [] } satisfies AdapterScanResult;

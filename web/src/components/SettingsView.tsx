@@ -413,10 +413,11 @@ export function SettingsView({
     const all = settingsData?.agents ?? [];
     return all.filter(
       (agent) =>
-        agent.disabled ||
-        agent.installed ||
-        agent.status === "active" ||
-        agent.status === "detected-no-usage",
+        agent.status !== "cloud-only" &&
+        (agent.disabled ||
+          agent.installed ||
+          agent.status === "active" ||
+          agent.status === "detected-no-usage"),
     );
   }, [settingsData]);
 

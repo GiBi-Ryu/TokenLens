@@ -138,6 +138,9 @@ async function startTestServer(
     WSL_DISTRO_NAME: undefined,
     WSL_INTEROP: undefined,
     TOKENLENS_DIR: env.homeDir,
+    // Keep the "missing source directories" fixture isolated from agent
+    // binaries that may be on the host PATH.
+    PATH: "",
   };
   const server = await startServer({
     port: 0,

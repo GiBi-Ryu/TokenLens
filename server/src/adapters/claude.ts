@@ -1,11 +1,14 @@
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 import type { AgentSession, SessionMessage, TokenUsage } from "@tokenlens/shared";
 import { estimateCostUsd } from "../pricing.ts";
+import { probeAgentInstallation } from "../platform/binary.ts";
+import { joinFor } from "../platform/paths.ts";
 import {
   asRecord,
   cleanDisplayText,
   collectFiles,
   deriveFilesTouched,
+  expandHomeDirPath,
   explicitRoots,
   isExistingDir,
   isExistingFile,
@@ -44,31 +47,46 @@ import {
 
 export type ClaudeListOptions = FileAdapterDiscoveryOptions;
 
-function expandEntry(entry: string): string[] {
+function expandEntry(entry: string, platform: NodeJS.Platform = process.platform): string[] {
   if (entry.endsWith(".jsonl") && isExistingFile(entry)) return [entry];
-  return [entry, join(entry, "projects")];
+  return [entry, joinFor(platform)(entry, "projects")];
 }
 
 /** Existing Claude projects roots to scan, in priority order. */
 export function discoverClaudeDirs(options: ClaudeListOptions = {}): string[] {
   const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const joinPath = joinFor(platform);
+  const home = resolveHomeDir(options);
   const explicit = explicitRoots(options);
   if (explicit.length > 0) {
-    return explicit.flatMap(expandEntry).filter((p) => isExistingDir(p) || isExistingFile(p));
+    return explicit.flatMap((entry) => expandEntry(entry, platform)).filter((p) => isExistingDir(p) || isExistingFile(p));
   }
-  const envDir = env.CLAUDE_DATA_DIR?.trim();
-  if (envDir) {
-    const fromEnv = [envDir, join(envDir, "projects")].filter(
-      (p) => isExistingDir(p) || isExistingFile(p),
-    );
-    if (fromEnv.length > 0) return [...new Set(fromEnv)];
+  const envDirs = [
+    expandHomeDirPath(env.CLAUDE_CONFIG_DIR, home),
+    expandHomeDirPath(env.CLAUDE_DATA_DIR, home),
+  ].filter(Boolean) as string[];
+  if (envDirs.length > 0) {
+    const fromEnv: string[] = [];
+    for (const envDir of envDirs) {
+      for (const candidate of [envDir, joinPath(envDir, "projects")]) {
+        if (!fromEnv.includes(candidate) && (isExistingDir(candidate) || isExistingFile(candidate))) fromEnv.push(candidate);
+      }
+    }
+    if (fromEnv.length > 0) return fromEnv;
   }
-  const native = join(resolveHomeDir(options), ".claude", "projects");
-  if (isExistingDir(native)) return [native];
+  const nativeCandidates = [
+    joinPath(home, ".claude", "projects"),
+    joinPath(home, ".config", "claude", "projects"),
+  ];
+  if (env.XDG_CONFIG_HOME?.trim()) nativeCandidates.push(joinPath(env.XDG_CONFIG_HOME.trim(), "claude", "projects"));
+  if (env.APPDATA?.trim()) nativeCandidates.push(joinPath(env.APPDATA.trim(), "Claude", "projects"));
+  if (env.LOCALAPPDATA?.trim()) nativeCandidates.push(joinPath(env.LOCALAPPDATA.trim(), "Claude", "projects"));
+  const nativeExisting = [...new Set(nativeCandidates)].filter((p) => isExistingDir(p) || isExistingFile(p));
   if (isWslEnvironment(env)) {
-    return wslExistingDirs(options, [".claude", "projects"]);
+    return [...new Set([...nativeExisting, ...wslExistingDirs(options, [".claude", "projects"])])];
   }
-  return [native];
+  return nativeExisting.length > 0 ? nativeExisting : [nativeCandidates[0]!];
 }
 export const discoverClaudeRoots = discoverClaudeDirs;
 
@@ -287,16 +305,21 @@ export function listClaudeSessions(options: ClaudeListOptions = {}): AgentSessio
   try {
     const roots = discoverClaudeDirs(options);
     const files = collectFiles(roots, (path) => path.endsWith(".jsonl"));
-    const sessions: AgentSession[] = [];
+    const byId = new Map<string, AgentSession>();
     for (const file of files) {
       try {
         const session = parseClaudeFile(file);
-        if (session) sessions.push(session);
+        if (session) {
+          const existing = byId.get(session.id);
+          if (!existing || session.messages.length > existing.messages.length || session.totalTokens.total > existing.totalTokens.total) {
+            byId.set(session.id, session);
+          }
+        }
       } catch {
         // One unreadable/corrupt file must not break the rest.
       }
     }
-    return sessions;
+    return [...byId.values()];
   } catch {
     return [];
   }
@@ -308,18 +331,27 @@ export const loadClaudeSessions = listClaudeSessions;
 import type { AgentAdapter, AdapterScanResult, DiscoveryContext } from "./types.ts";
 import { usageFromSessions, cursorsForFiles, collectFiles as _collect } from "./shared.ts";
 import { canonicalPathKey } from "../platform/paths.ts";
-function ctxOpts(ctx: DiscoveryContext): ClaudeListOptions { return { homeDir: ctx.homedir, env: ctx.env } as ClaudeListOptions; }
+function ctxOpts(ctx: DiscoveryContext): ClaudeListOptions {
+  const env = ctx.isWsl && !ctx.env.WSL_DISTRO_NAME?.trim()
+    ? { ...ctx.env, WSL_DISTRO_NAME: "1" }
+    : ctx.env;
+  return { homeDir: ctx.homedir, env, usersRootDir: ctx.wslUsersRoot, platform: ctx.platform } as ClaudeListOptions;
+}
 export const claudeAdapter: AgentAdapter = {
   id: "claude-code", name: "Claude Code", adapterKey: "claude-jsonl", capability: "full-replay-and-tokens",
   async detect(ctx) {
     const dirs = discoverClaudeDirs(ctxOpts(ctx));
     const existing = dirs.filter((d) => isExistingDir(d) || isExistingFile(d));
+    const install = probeAgentInstallation(ctx, "claude-code");
+    if (existing.length === 0 && install.installed) {
+      return { agentId: "claude-code", installed: true, status: "detected-no-usage", capability: "full-replay-and-tokens", detectedPaths: [], reason: "Claude Code installed; 0 local sessions found yet" };
+    }
     const sessions = existing.length ? listClaudeSessions(ctxOpts(ctx)) : [];
     const usage = usageFromSessions(sessions);
     return { agentId: "claude-code", installed: existing.length > 0, status: existing.length === 0 ? "not-installed" : usage.length ? "active" : "detected-no-usage", capability: "full-replay-and-tokens", detectedPaths: existing, ...(existing.length && !usage.length ? { reason: "Installed locally; 0 sessions with provider-reported tokens found" } : {}) };
   },
   async discoverSources(ctx) {
-    return discoverClaudeDirs(ctxOpts(ctx)).filter((d) => isExistingDir(d) || isExistingFile(d)).map((p) => ({ path: p, canonicalPath: canonicalPathKey(p), kind: "directory" as const, origin: (ctx.env.CLAUDE_DATA_DIR ? "env-override" : ctx.isWsl ? "wsl-windows" : "linux") as never }));
+    return discoverClaudeDirs(ctxOpts(ctx)).filter((d) => isExistingDir(d) || isExistingFile(d)).map((p) => ({ path: p, canonicalPath: canonicalPathKey(p), kind: "directory" as const, origin: (ctx.env.CLAUDE_DATA_DIR || ctx.env.CLAUDE_CONFIG_DIR ? "env-override" : ctx.isWsl ? "wsl-windows" : "linux") as never }));
   },
   async scan(ctx, previousCursors) {
     void previousCursors;

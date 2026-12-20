@@ -9,8 +9,13 @@ export {
   isAgentId,
   agentsByCategory,
   LEGACY_AGENT_ALIASES,
+  CLOUD_ONLY_AGENT_IDS,
+  isCloudOnlyAgent,
+  cloudOnlyAgentDetail,
+  CLOUD_ONLY_DEFAULT_DETAIL,
+  JULES_SUNSET_NOTICE,
 } from "./agents.ts";
-export type { AgentSpec, AgentCategory } from "./agents.ts";
+export type { AgentSpec, AgentCategory, CloudOnlyAgentId } from "./agents.ts";
 
 /** Canonical agent id. Legacy aliases (`claude`/`codex`/`gemini`) normalize via normalizeLegacyAgentId. */
 export type AgentName = AgentId;

@@ -17,6 +17,22 @@ function makeStaticDir(): { root: string; staticDir: string; home: string } {
   return { root, staticDir, home };
 }
 
+function isolatedEnv(home: string): Record<string, string | undefined> {
+  return {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: path.join(home, "AppData", "Roaming"),
+    LOCALAPPDATA: path.join(home, "AppData", "Local"),
+    XDG_DATA_HOME: path.join(home, ".local", "share"),
+    XDG_CONFIG_HOME: path.join(home, ".config"),
+    XDG_CACHE_HOME: path.join(home, ".cache"),
+    WSL_DISTRO_NAME: undefined,
+    WSL_INTEROP: undefined,
+    PATH: "",
+  };
+}
+
 async function closeQuietly(handle: StartedServer | undefined): Promise<void> {
   try { await handle?.close(); } catch { /* ignore */ }
 }
@@ -30,6 +46,8 @@ describe("startServer production mode", () => {
         port: 0,
         staticDir,
         dataDir: home,
+        env: isolatedEnv(home),
+        isWsl: false,
         indexDbPath: ":memory:",
         pollMs: 0,
         allowShutdown: true,
@@ -87,7 +105,7 @@ describe("startServer production mode", () => {
     const { home } = makeStaticDir();
     let handle: StartedServer | undefined;
     try {
-      handle = await startServer({ port: 0, dataDir: home, indexDbPath: ":memory:", pollMs: 0 });
+      handle = await startServer({ port: 0, dataDir: home, env: isolatedEnv(home), isWsl: false, indexDbPath: ":memory:", pollMs: 0 });
       const base = handle.url;
       const health = await (await fetch(`${base}/api/health`)).json() as Record<string, unknown>;
       expect(health.canShutdown).toBe(false);
@@ -140,7 +158,7 @@ describe("startServer production mode", () => {
     const { home } = makeStaticDir();
     let handle: StartedServer | undefined;
     try {
-      handle = await startServer({ port: 0, dataDir: home, indexDbPath: ":memory:", pollMs: 0 });
+      handle = await startServer({ port: 0, dataDir: home, env: isolatedEnv(home), isWsl: false, indexDbPath: ":memory:", pollMs: 0 });
       expect(handle.indexDb).not.toBeNull();
       const timestamp = "2026-01-01T10:00:00.000Z";
       const usage = (id: string, model: string, total: number): NormalizedUsage => ({

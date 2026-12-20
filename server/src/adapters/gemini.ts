@@ -1,12 +1,15 @@
-import { basename, dirname, join } from "node:path";
+import { basename, dirname } from "node:path";
 import type { AgentSession, SessionMessage, TokenUsage, ToolCall } from "@tokenlens/shared";
 import { estimateCostUsd } from "../pricing.ts";
+import { probeAgentInstallation } from "../platform/binary.ts";
+import { joinFor } from "../platform/paths.ts";
 import {
   applyContextSizes,
   asRecord,
   cleanDisplayText,
   collectFiles,
   deriveFilesTouched,
+  expandHomeDirPath,
   explicitRoots,
   firstNum,
   isExistingDir,
@@ -51,34 +54,56 @@ import {
 
 export type GeminiListOptions = FileAdapterDiscoveryOptions;
 
-function expandEntry(entry: string): string[] {
+function expandEntry(entry: string, platform: NodeJS.Platform = process.platform): string[] {
   if (/\.(json|jsonl)$/i.test(entry) && isExistingFile(entry)) return [entry];
-  return [entry, join(entry, "tmp")];
+  return [entry, joinFor(platform)(entry, "tmp")];
 }
 
 /** Existing Gemini roots to scan. */
 export function discoverGeminiDirs(options: GeminiListOptions = {}): string[] {
   const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const joinPath = joinFor(platform);
+  const home = resolveHomeDir(options);
   const explicit = explicitRoots(options);
   if (explicit.length > 0) {
-    return [...new Set(explicit.flatMap(expandEntry))].filter(
+    return [...new Set(explicit.flatMap((entry) => expandEntry(entry, platform)))].filter(
       (p) => isExistingDir(p) || isExistingFile(p),
     );
   }
-  const envDir = env.GEMINI_DATA_DIR?.trim();
-  if (envDir) {
-    const values = envDir.split(",").map((v) => v.trim()).filter(Boolean);
-    const fromEnv = [...new Set(values.flatMap(expandEntry))].filter(
+  const envDir = expandHomeDirPath(env.GEMINI_DATA_DIR, home);
+  const homeDirEnv = expandHomeDirPath(env.GEMINI_HOME, home);
+  if (envDir || homeDirEnv) {
+    const values = [
+      ...(envDir ? envDir.split(",").map((v) => v.trim()) : []),
+      ...(homeDirEnv ? [homeDirEnv] : []),
+    ].filter(Boolean);
+    const fromEnv = [...new Set(values.flatMap((entry) => expandEntry(entry, platform)))].filter(
       (p) => isExistingDir(p) || isExistingFile(p),
     );
     if (fromEnv.length > 0) return fromEnv;
   }
-  const native = join(resolveHomeDir(options), ".gemini", "tmp");
-  if (isExistingDir(native)) return [native];
-  if (isWslEnvironment(env)) {
-    return wslExistingDirs(options, [".gemini", "tmp"]);
+  const candidates = [
+    joinPath(home, ".gemini", "tmp"),
+    joinPath(home, ".config", "gemini", "tmp"),
+  ];
+  if (env.XDG_CONFIG_HOME?.trim()) candidates.push(joinPath(env.XDG_CONFIG_HOME.trim(), "gemini", "tmp"));
+  if (env.APPDATA?.trim()) {
+    candidates.push(joinPath(env.APPDATA.trim(), "gemini", "tmp"), joinPath(env.APPDATA.trim(), "gemini", "chats"));
   }
-  return [native];
+  if (env.LOCALAPPDATA?.trim()) {
+    candidates.push(joinPath(env.LOCALAPPDATA.trim(), "gemini", "tmp"), joinPath(env.LOCALAPPDATA.trim(), "gemini", "chats"));
+  }
+  const native = [...new Set(candidates)].filter((p) => isExistingDir(p));
+  if (isWslEnvironment(env)) {
+    return [...new Set([
+      ...native,
+      ...wslExistingDirs(options, [".gemini", "tmp"]),
+      ...wslExistingDirs(options, ["AppData", "Roaming", "gemini", "tmp"]),
+      ...wslExistingDirs(options, ["AppData", "Roaming", "gemini", "chats"]),
+    ])];
+  }
+  return native.length > 0 ? native : [joinPath(home, ".gemini", "tmp")];
 }
 export const discoverGeminiRoots = discoverGeminiDirs;
 
@@ -417,16 +442,21 @@ export function listGeminiSessions(options: GeminiListOptions = {}): AgentSessio
   try {
     const roots = discoverGeminiDirs(options);
     const files = collectFiles(roots, isChatFile);
-    const sessions: AgentSession[] = [];
+    const byId = new Map<string, AgentSession>();
     for (const file of files) {
       try {
         const session = parseGeminiFile(file);
-        if (session) sessions.push(session);
+        if (session) {
+          const existing = byId.get(session.id);
+          if (!existing || session.messages.length > existing.messages.length || session.totalTokens.total > existing.totalTokens.total) {
+            byId.set(session.id, session);
+          }
+        }
       } catch {
         // Skip a single unreadable/corrupt chat file.
       }
     }
-    return sessions;
+    return [...byId.values()];
   } catch {
     return [];
   }
@@ -438,18 +468,27 @@ export const loadGeminiSessions = listGeminiSessions;
 import type { AgentAdapter, AdapterScanResult, DiscoveryContext } from "./types.ts";
 import { usageFromSessions, cursorsForFiles, collectFiles as _collectG } from "./shared.ts";
 import { canonicalPathKey as _ckG } from "../platform/paths.ts";
-function ctxOptsG(ctx: DiscoveryContext): GeminiListOptions { return { homeDir: ctx.homedir, env: ctx.env, usersRootDir: ctx.wslUsersRoot } as GeminiListOptions; }
+function ctxOptsG(ctx: DiscoveryContext): GeminiListOptions {
+  const env = ctx.isWsl && !ctx.env.WSL_DISTRO_NAME?.trim()
+    ? { ...ctx.env, WSL_DISTRO_NAME: "1" }
+    : ctx.env;
+  return { homeDir: ctx.homedir, env, usersRootDir: ctx.wslUsersRoot, platform: ctx.platform } as GeminiListOptions;
+}
 export const geminiAdapter: AgentAdapter = {
   id: "gemini-cli", name: "Gemini CLI", adapterKey: "gemini-sessions", capability: "full-replay-and-tokens",
   async detect(ctx) {
     const dirs = discoverGeminiDirs(ctxOptsG(ctx));
     const existing = dirs.filter((d) => isExistingDir(d) || isExistingFile(d));
+    const install = probeAgentInstallation(ctx, "gemini-cli");
+    if (existing.length === 0 && install.installed) {
+      return { agentId: "gemini-cli", installed: true, status: "detected-no-usage", capability: "full-replay-and-tokens", detectedPaths: [], reason: "Gemini CLI installed; 0 local sessions found yet" };
+    }
     const sessions = existing.length ? listGeminiSessions(ctxOptsG(ctx)) : [];
     const usage = usageFromSessions(sessions);
     return { agentId: "gemini-cli", installed: existing.length > 0, status: existing.length === 0 ? "not-installed" : usage.length ? "active" : "detected-no-usage", capability: "full-replay-and-tokens", detectedPaths: existing, ...(existing.length && !usage.length ? { reason: "Installed locally; 0 sessions with provider-reported tokens found" } : {}) };
   },
   async discoverSources(ctx) {
-    return discoverGeminiDirs(ctxOptsG(ctx)).filter((d) => isExistingDir(d) || isExistingFile(d)).map((p) => ({ path: p, canonicalPath: _ckG(p), kind: "directory" as const, origin: (ctx.env.GEMINI_DATA_DIR ? "env-override" : ctx.isWsl ? "wsl-windows" : "linux") as never }));
+    return discoverGeminiDirs(ctxOptsG(ctx)).filter((d) => isExistingDir(d) || isExistingFile(d)).map((p) => ({ path: p, canonicalPath: _ckG(p), kind: "directory" as const, origin: (ctx.env.GEMINI_DATA_DIR || ctx.env.GEMINI_HOME ? "env-override" : ctx.isWsl ? "wsl-windows" : "linux") as never }));
   },
   async scan(ctx, previousCursors) {
     void previousCursors;

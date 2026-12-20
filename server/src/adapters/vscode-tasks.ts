@@ -2,8 +2,9 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import type { AgentId, AgentSession, SessionMessage, NormalizedUsage } from "@tokenlens/shared";
 import { getAgentName } from "@tokenlens/shared";
 import { estimateCostUsd, inferProvider } from "../pricing.ts";
-import { platformJoin, canonicalPathKey, type DiscoveryContext } from "../platform/paths.ts";
-import { ideExtensionRoot } from "../platform/ide-storage.ts";
+import { platformJoin, canonicalPathKey, splitPathList, type DiscoveryContext } from "../platform/paths.ts";
+import { ideExtensionRoot, ideExtensionInstallRoots, firstIdeExtensionInstall } from "../platform/ide-storage.ts";
+import { probeAgentInstallation } from "../platform/binary.ts";
 import { stableRecordId } from "../scanner/dedup.ts";
 import { asRecord, collectFiles, cursorsForFiles, deriveFilesTouched, emptyTokens, readJsonFile, readJsonLines, str, sumMessageTokens, titleFromFirstUser, toForwardSlashes, truncate, applyContextSizes, isExistingDir } from "./shared.ts";
 import { tokensFromUsageRecord, usageRecordToNormalized, textFromContent } from "./generic.ts";
@@ -23,13 +24,50 @@ export const VSCODE_TASK_CONFIGS: Record<string, VscodeTaskConfig> = {
 
 export function vscodeTaskRoots(ctx: DiscoveryContext, extensionId: string): string[] {
   const roots: string[] = [];
+  const add = (p: string | undefined) => {
+    if (p && !roots.includes(p)) roots.push(p);
+  };
   for (const r of ideExtensionRoot(ctx, extensionId)) {
     const tasks = platformJoin(ctx, r.extensionRoot, "tasks");
-    if (!roots.includes(tasks)) roots.push(tasks);
+    add(tasks);
+    // Case-insensitive on-disk extension folder (notably lowercase
+    // `kilocode.kilo-code` in older VS Code globalStorage trees on Linux).
+    try {
+      const gsRoot = r.root;
+      for (const entry of readdirSync(gsRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        if (entry.name.toLowerCase() !== extensionId.toLowerCase()) continue;
+        add(platformJoin(ctx, gsRoot, entry.name, "tasks"));
+      }
+    } catch { /* globalStorage missing */ }
   }
-  const override = ctx.env.TOKENLENS_PROJECT_DIRS?.trim();
-  if (override) for (const d of override.split(/[;:]/).filter(Boolean)) roots.push(platformJoin(ctx, d, extensionId, "tasks"));
-  for (const d of ctx.extraDirs ?? []) roots.push(platformJoin(ctx, d, extensionId, "tasks"));
+  const envKeys: readonly string[] = [
+    "TOKENLENS_PROJECT_DIRS",
+    ...(extensionId === "saoudrizwan.claude-dev"
+      ? ["CLINE_SESSION_DATA_DIR", "CLINE_DATA_DIR", "CLINE_DIR"]
+      : extensionId === "rooveterinaryinc.roo-cline"
+        ? ["ROO_SESSION_DATA_DIR", "ROO_DATA_DIR", "ROO_DIR"]
+        : ["KILO_SESSION_DATA_DIR", "KILO_CODE_DATA_DIR"]),
+  ];
+  for (const key of envKeys) {
+    const raw = ctx.env[key]?.trim();
+    if (!raw) continue;
+    const values = key === "TOKENLENS_PROJECT_DIRS" ? splitPathList(raw, ctx.platform) : [raw];
+    for (const value of values) {
+      if (key === "TOKENLENS_PROJECT_DIRS") {
+        add(platformJoin(ctx, value, extensionId, "tasks"));
+        continue;
+      }
+      add(value);
+      add(platformJoin(ctx, value, "tasks"));
+      add(platformJoin(ctx, value, extensionId, "tasks"));
+      add(platformJoin(ctx, value, "globalStorage", extensionId, "tasks"));
+    }
+  }
+  for (const d of ctx.extraDirs ?? []) {
+    add(platformJoin(ctx, d, extensionId, "tasks"));
+    add(d);
+  }
   return roots;
 }
 
@@ -66,7 +104,9 @@ export function parseVscodeTaskDir(agentId: AgentId, taskDir: string): { session
     }));
   };
   // ui_messages drives usage (per-request), history drives replay text - never sum both summaries
-  const uiList: unknown[] = Array.isArray(uiMessages) ? uiMessages : [];
+  const uiList: unknown[] = Array.isArray(uiMessages)
+    ? uiMessages
+    : (Array.isArray(asRecord(uiMessages)?.messages) ? asRecord(uiMessages)!.messages as unknown[] : []);
   for (const raw of uiList) {
     const row = asRecord(raw);
     if (!row) continue;
@@ -164,23 +204,39 @@ export function makeVscodeTaskAdapter(cfg: VscodeTaskConfig): AgentAdapter {
   return {
     id: cfg.agentId, name: getAgentName(cfg.agentId), adapterKey: cfg.adapterKey, capability: "full-replay-and-tokens",
     async detect(ctx) {
-      const roots = vscodeTaskRoots(ctx, cfg.extensionId).filter((r) => isExistingDir(r));
-      if (!roots.length) return { agentId: cfg.agentId, installed: false, status: "not-installed", capability: "full-replay-and-tokens", detectedPaths: [] };
-      // installed if extension root exists even with 0 tasks
-      const extRoots = ideExtensionRoot(ctx, cfg.extensionId).filter((r) => isExistingDir(r.extensionRoot));
+      const allRoots = vscodeTaskRoots(ctx, cfg.extensionId);
+      const roots = allRoots.filter((r) => isExistingDir(r));
+      // installed if the extension/config root exists even with 0 tasks
+      const extRoots: string[] = [];
+      for (const r of ideExtensionRoot(ctx, cfg.extensionId)) {
+        if (isExistingDir(r.extensionRoot) && !extRoots.includes(r.extensionRoot)) extRoots.push(r.extensionRoot);
+        try {
+          for (const entry of readdirSync(r.root, { withFileTypes: true })) {
+            if (!entry.isDirectory() || entry.name.toLowerCase() !== cfg.extensionId.toLowerCase()) continue;
+            const p = platformJoin(ctx, r.root, entry.name);
+            if (isExistingDir(p) && !extRoots.includes(p)) extRoots.push(p);
+          }
+        } catch { /* globalStorage missing */ }
+      }
+      const install = probeAgentInstallation(ctx, cfg.agentId);
+      const installedExt = firstIdeExtensionInstall(ctx, cfg.extensionId);
+      const installed = extRoots.length > 0 || roots.length > 0 || Boolean(installedExt) || install.installed;
+      if (!installed) return { agentId: cfg.agentId, installed: false, status: "not-installed", capability: "full-replay-and-tokens", detectedPaths: [] };
       let usageCount = 0;
-      for (const root of roots.slice(0, 3)) {
+      for (const root of roots) {
         try {
           const tasks = readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory());
-          for (const t of tasks.slice(0, 20)) { usageCount += parseVscodeTaskDir(cfg.agentId, joinPlatform(root, t.name)).usage.length; if (usageCount) break; }
+          for (const t of tasks.slice(0, 50)) { usageCount += parseVscodeTaskDir(cfg.agentId, joinPlatform(root, t.name)).usage.length; if (usageCount) break; }
         } catch { /* ignore */ }
         if (usageCount) break;
       }
-      const installed = extRoots.length > 0 || roots.length > 0;
-      return { agentId: cfg.agentId, installed, status: usageCount ? "active" : "detected-no-usage", capability: "full-replay-and-tokens", detectedPaths: roots, ...(installed && !usageCount ? { reason: "Installed locally; 0 tasks with provider-reported token records found" } : {}) };
+      const detectedPaths = [...new Set([...roots, ...extRoots, ...(installedExt ? [installedExt] : [])])];
+      return { agentId: cfg.agentId, installed, status: usageCount ? "active" : "detected-no-usage", capability: "full-replay-and-tokens", detectedPaths, ...(!usageCount ? { reason: roots.length ? "Installed locally; 0 tasks with provider-reported token records found" : "Installed locally; 0 sessions found yet" } : {}) };
     },
     async discoverSources(ctx) {
-      return vscodeTaskRoots(ctx, cfg.extensionId).filter((r) => isExistingDir(r)).map((p) => ({ path: p, canonicalPath: canonicalPathKey(p), kind: "directory" as const, origin: "ide-storage" as never }));
+      const taskRoots = vscodeTaskRoots(ctx, cfg.extensionId).filter((r) => isExistingDir(r)).map((p) => ({ path: p, canonicalPath: canonicalPathKey(p), kind: "directory" as const, origin: "ide-storage" as never }));
+      const extRoots = ideExtensionInstallRoots(ctx, cfg.extensionId).map((p) => ({ path: p, canonicalPath: canonicalPathKey(p), kind: "directory" as const, origin: "ide-storage" as never }));
+      return [...taskRoots, ...extRoots];
     },
     async scan(ctx, _prev) {
       const roots = vscodeTaskRoots(ctx, cfg.extensionId).filter((r) => isExistingDir(r));

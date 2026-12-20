@@ -6,7 +6,7 @@ import { isIP, type AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AgentSession, DetectionResult, OverviewStats } from "@tokenlens/shared";
-import { SUPPORTED_AGENTS, normalizeLegacyAgentId, getAgentName } from "@tokenlens/shared";
+import { SUPPORTED_AGENTS, normalizeLegacyAgentId, getAgentName, isCloudOnlyAgent, cloudOnlyAgentDetail } from "@tokenlens/shared";
 import { sessionsToCsv, sessionsToJson, exportFilename } from "@tokenlens/shared/export";
 import {
   POLL_INTERVAL_OPTIONS,
@@ -548,6 +548,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
     }
     return SUPPORTED_AGENTS.map((spec) => {
       const det = cachedDetections.find((d) => d.agentId === spec.id);
+      const cloudOnly = isCloudOnlyAgent(spec.id);
+      const reason = det?.reason ?? (cloudOnly ? cloudOnlyAgentDetail(spec.id) : undefined);
       const t = totals.get(spec.id) ?? { tokens: 0, costUsd: 0 };
       let usageCount = 0;
       try {
@@ -560,12 +562,12 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         name: spec.name,
         category: spec.category,
         adapter: spec.adapter,
-        status: det?.status ?? "not-installed",
+        status: det?.status ?? (cloudOnly ? "cloud-only" : "not-installed"),
         installed: det?.installed ?? false,
         capability: det?.capability ?? "detection-only",
         detectedPaths: det?.detectedPaths ?? [],
         disabled: disabled.has(spec.id),
-        ...(det?.reason ? { reason: det.reason } : {}),
+        ...(reason ? { reason } : {}),
         ...(det?.versionHint ? { versionHint: det.versionHint } : {}),
         sessionCount: sessionCounts.get(spec.id) ?? 0,
         usageCount,
@@ -585,7 +587,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       (agent) => agent.status === "active" && !agent.disabled,
     ).length;
     const detectedAgentCount = agents.filter(
-      (agent) => agent.installed || agent.status === "active" || agent.status === "detected-no-usage",
+      (agent) =>
+        agent.status !== "cloud-only" &&
+        (agent.installed || agent.status === "active" || agent.status === "detected-no-usage"),
     ).length;
     const tracking: TrackingSummary = {
       mode: demoMode ? "demo" : "live",
@@ -979,14 +983,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         const disabled = new Set(currentSettings.disabledAgents);
         const agents = SUPPORTED_AGENTS.map((spec) => {
           const det = cachedDetections.find((d) => d.agentId === spec.id);
+          const cloudOnly = isCloudOnlyAgent(spec.id);
+          const reason = det?.reason ?? (cloudOnly ? cloudOnlyAgentDetail(spec.id) : undefined);
           const sessionsForAgent = indexDb ? indexDb.listSessions({ agent: spec.id }).length : 0;
           const usageCount = indexDb ? indexDb.countUsage({ agent: spec.id }) : 0;
           const t = totals.get(spec.id) ?? { tokens: 0, costUsd: 0 };
           return {
             id: spec.id, name: spec.name, category: spec.category, adapter: spec.adapter,
-            status: det?.status ?? "not-installed", installed: det?.installed ?? false,
+            status: det?.status ?? (cloudOnly ? "cloud-only" : "not-installed"), installed: det?.installed ?? false,
             capability: det?.capability ?? "detection-only",
-            detectedPaths: det?.detectedPaths ?? [], ...(det?.reason ? { reason: det.reason } : {}), ...(det?.versionHint ? { versionHint: det.versionHint } : {}),
+            detectedPaths: det?.detectedPaths ?? [], ...(reason ? { reason } : {}), ...(det?.versionHint ? { versionHint: det.versionHint } : {}),
             sessionCount: sessionsForAgent, usageCount, totalTokens: t.tokens, costUsd: t.costUsd, tokens: t.tokens,
             disabled: disabled.has(spec.id),
           };

@@ -380,10 +380,11 @@ describe("TokenLensTui lifecycle", () => {
     expect(out.last()).toContain("Opened dashboard in browser");
     await vi.waitFor(() => {
       expect(out.last()).toContain("TokenLens is running...");
-    });
+    }, { timeout: 3000 });
 
     input.emit("data", "r");
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(out.last()).toContain("Rescan failed");
+    await vi.waitFor(() => {
+      expect(out.last()).toContain("Rescan failed");
+    }, { timeout: 3000, interval: 5 });
   });
 });

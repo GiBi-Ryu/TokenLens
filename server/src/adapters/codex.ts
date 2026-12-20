@@ -1,6 +1,8 @@
-import { join } from "node:path";
+import { dirname } from "node:path";
 import type { AgentSession, SessionMessage, TokenUsage, ToolCall } from "@tokenlens/shared";
 import { estimateCostUsd } from "../pricing.ts";
+import { probeAgentInstallation } from "../platform/binary.ts";
+import { joinFor } from "../platform/paths.ts";
 import {
   addTokens,
   applyContextSizes,
@@ -9,6 +11,7 @@ import {
   collectFiles,
   deriveFilesTouched,
   emptyTokens,
+  expandHomeDirPath,
   explicitRoots,
   isExistingDir,
   isExistingFile,
@@ -49,37 +52,64 @@ import {
 
 export type CodexListOptions = FileAdapterDiscoveryOptions;
 
-function expandEntry(entry: string): string[] {
+function expandEntry(entry: string, platform: NodeJS.Platform = process.platform): string[] {
   if (entry.endsWith(".jsonl") && isExistingFile(entry)) return [entry];
-  return [entry, join(entry, "sessions"), join(entry, "archived_sessions")];
+  const joinPath = joinFor(platform);
+  return [entry, joinPath(entry, "sessions"), joinPath(entry, "archived_sessions")];
 }
 
 /** Existing Codex roots (sessions + archived_sessions) to scan. */
 export function discoverCodexDirs(options: CodexListOptions = {}): string[] {
   const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const joinPath = joinFor(platform);
+  const home = resolveHomeDir(options);
   const explicit = explicitRoots(options);
   if (explicit.length > 0) {
-    return [...new Set(explicit.flatMap(expandEntry))].filter(
+    return [...new Set(explicit.flatMap((entry) => expandEntry(entry, platform)))].filter(
       (p) => isExistingDir(p) || isExistingFile(p),
     );
   }
-  const envDir = env.CODEX_DATA_DIR?.trim();
+  const envDir = expandHomeDirPath(env.CODEX_DATA_DIR, home);
   if (envDir) {
-    const fromEnv = expandEntry(envDir).filter((p) => isExistingDir(p) || isExistingFile(p));
+    const fromEnv = expandEntry(envDir, platform).filter((p) => isExistingDir(p) || isExistingFile(p));
     if (fromEnv.length > 0) return [...new Set(fromEnv)];
   }
-  const codexHome = env.CODEX_HOME?.trim() || join(resolveHomeDir(options), ".codex");
-  const native = [join(codexHome, "sessions"), join(codexHome, "archived_sessions")].filter(
-    (p) => isExistingDir(p),
-  );
-  if (native.length > 0) return native;
+  const sessionsDir = expandHomeDirPath(env.CODEX_SESSIONS_DIR, home);
+  if (sessionsDir) {
+    const fromEnv = [sessionsDir].filter((p) => isExistingDir(p) || isExistingFile(p));
+    if (fromEnv.length > 0) return [sessionsDir];
+  }
+  const codexHome = expandHomeDirPath(env.CODEX_HOME, home) || joinPath(home, ".codex");
+  const candidates = [
+    joinPath(codexHome, "sessions"),
+    joinPath(codexHome, "archived_sessions"),
+    joinPath(home, ".config", "codex", "sessions"),
+    joinPath(home, ".config", "codex", "archived_sessions"),
+  ];
+  if (env.XDG_DATA_HOME?.trim()) {
+    candidates.push(joinPath(env.XDG_DATA_HOME.trim(), "codex", "sessions"));
+    candidates.push(joinPath(env.XDG_DATA_HOME.trim(), "codex", "archived_sessions"));
+  }
+  if (env.APPDATA?.trim()) {
+    candidates.push(joinPath(env.APPDATA.trim(), "Codex", "sessions"));
+    candidates.push(joinPath(env.APPDATA.trim(), "Codex", "archived_sessions"));
+  }
+  if (env.LOCALAPPDATA?.trim()) {
+    candidates.push(joinPath(env.LOCALAPPDATA.trim(), "Codex", "sessions"));
+    candidates.push(joinPath(env.LOCALAPPDATA.trim(), "Codex", "archived_sessions"));
+  }
+  const native = [...new Set(candidates)].filter((p) => isExistingDir(p));
   if (isWslEnvironment(env)) {
-    return [
+    return [...new Set([
+      ...native,
       ...wslExistingDirs(options, [".codex", "sessions"]),
       ...wslExistingDirs(options, [".codex", "archived_sessions"]),
-    ];
+      ...wslExistingDirs(options, ["AppData", "Roaming", "Codex", "sessions"]),
+      ...wslExistingDirs(options, ["AppData", "Roaming", "Codex", "archived_sessions"]),
+    ])];
   }
-  return [join(codexHome, "sessions"), join(codexHome, "archived_sessions")];
+  return native.length > 0 ? native : [joinPath(codexHome, "sessions"), joinPath(codexHome, "archived_sessions")];
 }
 export const discoverCodexRoots = discoverCodexDirs;
 
@@ -378,7 +408,7 @@ function parseCodexFile(filePath: string): AgentSession | null {
     id: sessionId || uuidInName || fileBase.replace(/\.jsonl$/i, "") || "codex-session",
     agent: "codex-cli",
     title: titleFromFirstUser(messages),
-    projectPath: cwd || toForwardSlashes(join(filePath, "..")),
+    projectPath: cwd || toForwardSlashes(dirname(filePath)),
     startedAt: firstTimestamp ?? messages[0]?.timestamp ?? new Date(0).toISOString(),
     updatedAt: lastTimestamp ?? messages[messages.length - 1]?.timestamp ?? new Date(0).toISOString(),
     primaryModel: primaryModel || messages.find((m) => m.model)?.model || "unknown",
@@ -394,16 +424,21 @@ export function listCodexSessions(options: CodexListOptions = {}): AgentSession[
   try {
     const roots = discoverCodexDirs(options);
     const files = collectFiles(roots, (path) => path.endsWith(".jsonl"));
-    const sessions: AgentSession[] = [];
+    const byId = new Map<string, AgentSession>();
     for (const file of files) {
       try {
         const session = parseCodexFile(file);
-        if (session) sessions.push(session);
+        if (session) {
+          const existing = byId.get(session.id);
+          if (!existing || session.messages.length > existing.messages.length || session.totalTokens.total > existing.totalTokens.total) {
+            byId.set(session.id, session);
+          }
+        }
       } catch {
         // Skip a single unreadable/corrupt rollout.
       }
     }
-    return sessions;
+    return [...byId.values()];
   } catch {
     return [];
   }
@@ -415,21 +450,32 @@ export const loadCodexSessions = listCodexSessions;
 import type { AgentAdapter, AdapterScanResult, DiscoveryContext } from "./types.ts";
 import { usageFromSessions, cursorsForFiles, collectFiles as _collect2 } from "./shared.ts";
 import { canonicalPathKey as _ck2 } from "../platform/paths.ts";
-function ctxOptsC(ctx: DiscoveryContext): CodexListOptions { return { homeDir: ctx.homedir, env: ctx.env, usersRootDir: ctx.wslUsersRoot } as CodexListOptions; }
+function ctxOptsC(ctx: DiscoveryContext): CodexListOptions {
+  const env = ctx.isWsl && !ctx.env.WSL_DISTRO_NAME?.trim()
+    ? { ...ctx.env, WSL_DISTRO_NAME: "1" }
+    : ctx.env;
+  return { homeDir: ctx.homedir, env, usersRootDir: ctx.wslUsersRoot, platform: ctx.platform } as CodexListOptions;
+}
 function makeCodexAdapter(id: "codex-cli" | "codex-desktop"): AgentAdapter {
   return {
     id, name: id === "codex-cli" ? "OpenAI Codex CLI" : "OpenAI Codex Desktop", adapterKey: "codex-jsonl", capability: "full-replay-and-tokens",
     async detect(ctx) {
       const dirs = discoverCodexDirs(ctxOptsC(ctx));
       const existing = dirs.filter((d) => isExistingDir(d) || isExistingFile(d));
-      // Desktop hint: Application Support/Codex or %APPDATA%/Codex presence
-      const desktopHint = id === "codex-desktop" && existing.length === 0;
-      if (id === "codex-desktop" && desktopHint) {
-        return { agentId: id, installed: false, status: "not-installed", capability: "full-replay-and-tokens", detectedPaths: [], reason: "No Codex Desktop storage detected; CLI sessions are attributed to codex-cli to avoid double-counting" };
-      }
+      const install = probeAgentInstallation(ctx, id);
       if (id === "codex-desktop") {
-        // Only claim active when a desktop hint path exists; otherwise sessions belong to CLI (handled by registry dedup preferring CLI)
-        return { agentId: id, installed: false, status: "detected-no-usage", capability: "full-replay-and-tokens", detectedPaths: existing, reason: "Codex Desktop shares ~/.codex sessions with CLI; sessions attributed to codex-cli to prevent double-counting" };
+        const installed = existing.length > 0 || Boolean(install.desktopApp);
+        if (!installed) {
+          return { agentId: id, installed: false, status: "not-installed", capability: "full-replay-and-tokens", detectedPaths: [], reason: "No Codex Desktop storage or app install detected" };
+        }
+        return {
+          agentId: id, installed: true, status: "detected-no-usage", capability: "full-replay-and-tokens",
+          detectedPaths: [...existing, ...(install.desktopApp ? [install.desktopApp] : [])],
+          reason: "Codex Desktop shares ~/.codex sessions with CLI; sessions are attributed to codex-cli to prevent double-counting",
+        };
+      }
+      if (existing.length === 0 && install.installed) {
+        return { agentId: id, installed: true, status: "detected-no-usage", capability: "full-replay-and-tokens", detectedPaths: [], reason: "Codex CLI installed; 0 local sessions found yet" };
       }
       const sessions = listCodexSessions(ctxOptsC(ctx));
       const usage = usageFromSessions(sessions);

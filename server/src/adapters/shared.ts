@@ -1,6 +1,7 @@
 import { closeSync, openSync, readSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import type { SessionMessage, TokenUsage, ToolCall } from "@tokenlens/shared";
@@ -25,6 +26,8 @@ export interface FileAdapterDiscoveryOptions {
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
   usersRootDir?: string;
+  platform?: NodeJS.Platform;
+  isWsl?: boolean;
 }
 
 export const MAX_LOG_FILE_BYTES = 64 * 1024 * 1024;
@@ -65,8 +68,52 @@ export function sha256Id(input: string): string {
   return createHash("sha256").update(input, "utf8").digest("hex");
 }
 
+function hasNonEmptyWal(dbPath: string): boolean {
+  try {
+    return statSync(`${dbPath}-wal`).size > 0;
+  } catch {
+    return false;
+  }
+}
+
+function sleepSync(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch { /* runtime without SharedArrayBuffer */ }
+}
+
+/**
+ * Open a SQLite database strictly read-only.
+ *
+ * Live agent databases frequently have non-empty `-wal` files (Kilo, Crush,
+ * OpenCode). Opening with `immutable=1` would silently ignore committed WAL
+ * frames and drop recent rows, so it is only used as a last-resort busy
+ * fallback when there is no non-empty WAL. A normal read-only connection with
+ * a busy timeout reads the WAL safely without writing to the source files.
+ */
 export function openReadOnlySqlite(dbPath: string): DatabaseSync {
-  return new DatabaseSync(dbPath, { readOnly: true, timeout: 3000 });
+  const tryOpen = (): DatabaseSync =>
+    new DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
+  let lastError: unknown;
+  for (const delay of [0, 25, 75]) {
+    if (delay > 0) sleepSync(delay);
+    try {
+      return tryOpen();
+    } catch (error) {
+      lastError = error;
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/busy|locked/i.test(message)) throw error;
+    }
+  }
+  if (!hasNonEmptyWal(dbPath)) {
+    try {
+      return new DatabaseSync(`${pathToFileURL(dbPath).href}?mode=ro&immutable=1`, {
+        readOnly: true,
+        timeout: 1000,
+      });
+    } catch { /* preserve original busy error */ }
+  }
+  throw lastError instanceof Error ? lastError : new Error(`Unable to open SQLite read-only: ${dbPath}`);
 }
 
 export function sqliteTables(db: DatabaseSync): string[] {
@@ -119,11 +166,23 @@ export function firstNum(record: Row, keys: string[]): number {
 
 export function isoFromTimestamp(value: unknown): string | null {
   if (typeof value === "number" && value > 0) {
-    const date = new Date(value);
+    // Agent ledgers mix Unix seconds (Crush, several Python CLIs) and
+    // Unix milliseconds (OpenCode/Kilo, JS exporters). Normalize both.
+    const ms = value < 1e12 ? value * 1000 : value;
+    const date = new Date(ms);
     return Number.isNaN(date.getTime()) ? null : date.toISOString();
   }
   if (typeof value === "string" && value.length > 0) {
-    const parsed = new Date(value);
+    const trimmed = value.trim();
+    if (/^\d{10,16}$/.test(trimmed)) {
+      const numeric = Number(trimmed);
+      if (Number.isFinite(numeric) && numeric > 0) {
+        const ms = numeric < 1e12 ? numeric * 1000 : numeric;
+        const date = new Date(ms);
+        if (!Number.isNaN(date.getTime())) return date.toISOString();
+      }
+    }
+    const parsed = new Date(trimmed);
     return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
   }
   return null;
@@ -180,25 +239,157 @@ export function resolveHomeDir(options: FileAdapterDiscoveryOptions): string {
   return options.homeDir || homedir();
 }
 
+/** Expand a leading `~` in an env override using the adapter's homeDir. */
+export function expandHomeDirPath(raw: string | undefined, home: string): string | undefined {
+  const value = raw?.trim();
+  if (!value) return undefined;
+  if (value === "~") return home;
+  if (value.startsWith("~/") || value.startsWith("~\\")) {
+    return `${home.replace(/[\\/]+$/, "")}/${value.slice(2).replace(/\\/g, "/")}`;
+  }
+  return value;
+}
+
+const SENSITIVE_DIR_NAMES = new Set([
+  "credentials",
+  "mcp-oauth",
+]);
+
+/**
+ * Keep credential stores, OAuth token caches and API-key files out of every
+ * directory walk. Matching is by path segment / basename only; no file is
+ * opened to decide.
+ */
+export function isSensitiveFileName(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (
+    lower === "auth.json" ||
+    lower === "auth.yaml" ||
+    lower === "auth.yml" ||
+    lower === ".env" ||
+    lower.startsWith(".env.") ||
+    lower === "secrets.yaml" ||
+    lower === "secrets.yml" ||
+    lower === "secrets.json" ||
+    lower === "secret.json" ||
+    lower === "id_rsa" ||
+    lower === "id_ed25519" ||
+    lower === "token.json" ||
+    lower === "tokens.json" ||
+    lower === "cookies" ||
+    lower === "cookies.sqlite"
+  ) return true;
+  if (
+    lower.includes("oauth") ||
+    lower.includes("credential") ||
+    lower.includes("api-key") ||
+    lower.includes("api_key") ||
+    lower.includes("apikey") ||
+    lower.includes("secret") ||
+    lower.includes("access-token") ||
+    lower.includes("access_token") ||
+    lower.includes("refresh-token") ||
+    lower.includes("refresh_token") ||
+    lower.includes("keychain") ||
+    lower.includes("keyring")
+  ) {
+    return true;
+  }
+  if (
+    lower === "credentials" ||
+    lower === "credentials.json" ||
+    lower === "credentials.sqlite" ||
+    lower === "credentials.db" ||
+    lower === "credential.json" ||
+    lower === "device-key.json" ||
+    lower === "device_key.json" ||
+    lower === "oauth.json" ||
+    lower === "oauth-tokens.json" ||
+    lower === "oauth_tokens.json" ||
+    lower === "api-key.json" ||
+    lower === "api_keys.json" ||
+    lower === "apikeys.json" ||
+    lower === "api-keys.json"
+  ) {
+    return true;
+  }
+  if (lower.includes("auth-secrets") || lower.startsWith("mcp-oauth")) return true;
+  if (
+    lower.endsWith(".auth.json") ||
+    lower.endsWith(".credentials.json") ||
+    lower.endsWith(".secret.json") ||
+    lower.endsWith(".secrets.json") ||
+    lower.endsWith(".token") ||
+    lower.endsWith("-tokens.json") ||
+    lower.endsWith("_tokens.json") ||
+    lower.endsWith("-token.json") ||
+    lower.endsWith("_token.json") ||
+    lower.endsWith(".pem") ||
+    lower.endsWith(".key") ||
+    lower.endsWith(".p12") ||
+    lower.endsWith(".pfx") ||
+    lower.endsWith(".jks")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** Table names that may hold credentials / OAuth state and must never be read. */
+export function isSensitiveSqliteTable(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (/^(credentials?|accounts?|oauth|oauth_tokens?|auth|secrets?|api[_-]?keys?|keyring|keychain|tokens?)$/i.test(lower)) return true;
+  if (lower.includes("credential") || lower.includes("oauth")) return true;
+  return false;
+}
+
+export function isSensitivePath(path: string): boolean {
+  const segments = path.replace(/\\/g, "/").split("/").filter(Boolean);
+  for (const segment of segments) {
+    const lower = segment.toLowerCase();
+    if (SENSITIVE_DIR_NAMES.has(lower)) return true;
+    if (isSensitiveFileName(segment)) return true;
+  }
+  return false;
+}
+
 /** Expand `/mnt/c/Users/<user>/…` for every user dir that actually exists. */
 export function wslExistingDirs(
   options: FileAdapterDiscoveryOptions,
   suffixParts: string[],
 ): string[] {
   const usersRoot = options.usersRootDir ?? "/mnt/c/Users";
-  let users: string[];
-  try {
-    users = readdirSync(usersRoot, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name)
-      .sort();
-  } catch {
-    return [];
+  const roots = [usersRoot];
+  if (usersRoot === "/mnt/c/Users") {
+    try {
+      for (const entry of readdirSync("/mnt", { withFileTypes: true })) {
+        if (!entry.isDirectory() || !/^[a-zA-Z]$/.test(entry.name)) continue;
+        if (entry.name.toLowerCase() === "c") continue;
+        const candidate = `/mnt/${entry.name.toLowerCase()}/Users`;
+        try { if (statSync(candidate).isDirectory()) roots.push(candidate); } catch { /* ignore */ }
+      }
+    } catch { /* no /mnt */ }
   }
-  return users
-    .map((user) => join(usersRoot, user, ...suffixParts))
-    .filter((dir) => isExistingDir(dir));
+  const out: string[] = [];
+  for (const root of roots) {
+    let users: string[];
+    try {
+      users = readdirSync(root, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory()
+          && !SYSTEM_WSL_USER_NAMES.has(entry.name.toLowerCase())
+          && entry.name.toLowerCase() !== "desktop.ini")
+        .map((entry) => entry.name)
+        .sort();
+    } catch { continue; }
+    for (const user of users) {
+      const dir = join(root, user, ...suffixParts);
+      if (isExistingDir(dir) && !out.includes(dir)) out.push(dir);
+    }
+  }
+  return out;
 }
+
+const SYSTEM_WSL_USER_NAMES = new Set(["all users", "default", "default user", "public"]);
 
 /** Explicit roots from options (`roots` / `rootDir` / `dirs`), normalized to a list. */
 export function explicitRoots(options: FileAdapterDiscoveryOptions): string[] {
@@ -223,12 +414,13 @@ export function collectFiles(
   roots: string[],
   predicate: (path: string) => boolean,
 ): string[] {
-  const found = new Set<string>();
+  const found = new Map<string, string>();
   const visited = new Set<string>();
   const walk = (dir: string, depth: number): void => {
     if (depth > MAX_WALK_DEPTH) return;
     let real = dir;
     try { real = realpathSync(dir); } catch { /* ignore */ }
+    if (isSensitivePath(real)) return;
     if (visited.has(real)) return;
     visited.add(real);
     let entries;
@@ -238,13 +430,31 @@ export function collectFiles(
       return;
     }
     for (const entry of [...entries].sort((a, b) => a.name.localeCompare(b.name))) {
-      if (entry.isSymbolicLink()) continue;
       const full = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(full, depth + 1);
-      } else if (entry.isFile() && predicate(full)) {
+      if (isSensitivePath(full) || isSensitiveFileName(entry.name)) continue;
+      let entryIsDir = entry.isDirectory();
+      let entryIsFile = entry.isFile();
+      if (entry.isSymbolicLink()) {
         try {
-          if (statSync(full).size <= MAX_LOG_FILE_BYTES) found.add(full);
+          const target = statSync(full);
+          entryIsDir = target.isDirectory();
+          entryIsFile = target.isFile();
+        } catch {
+          continue;
+        }
+      }
+      let realFull = full;
+      try { realFull = realpathSync(full); } catch { /* keep lexical */ }
+      if (isSensitivePath(realFull)) continue;
+      if (entryIsDir) {
+        if (entry.name === "node_modules" || entry.name === ".git" || entry.name === ".pnpm-store") continue;
+        walk(full, depth + 1);
+      } else if (entryIsFile && predicate(full)) {
+        try {
+          if (statSync(full).size <= MAX_LOG_FILE_BYTES) {
+            const key = canonicalPathKey(realFull);
+            if (!found.has(key)) found.set(key, full);
+          }
         } catch {
           // Skip unreadable files.
         }
@@ -252,13 +462,19 @@ export function collectFiles(
     }
   };
   for (const root of roots) {
+    if (isSensitivePath(root) || isSensitiveFileName(basename(root))) continue;
     if (isExistingFile(root)) {
-      if (predicate(root)) found.add(root);
+      if (predicate(root)) {
+        let realRoot = root;
+        try { realRoot = realpathSync(root); } catch { /* ignore */ }
+        const key = canonicalPathKey(realRoot);
+        if (!found.has(key)) found.set(key, root);
+      }
     } else if (isExistingDir(root)) {
       walk(root, 0);
     }
   }
-  return [...found].sort();
+  return [...found.values()].sort();
 }
 
 /**
@@ -267,6 +483,7 @@ export function collectFiles(
  * Returns [] for missing/unreadable/oversized files.
  */
 export function readJsonLines(path: string): unknown[] {
+  if (isSensitivePath(path)) return [];
   let text: string;
   try {
     if (statSync(path).size > MAX_LOG_FILE_BYTES) return [];
@@ -289,6 +506,7 @@ export function readJsonLines(path: string): unknown[] {
 
 /** Read a whole JSON file; null when missing/unreadable/malformed. */
 export function readJsonFile(path: string): unknown {
+  if (isSensitivePath(path)) return null;
   try {
     if (statSync(path).size > MAX_LOG_FILE_BYTES) return null;
     return JSON.parse(readFileSync(path, "utf8")) as unknown;
