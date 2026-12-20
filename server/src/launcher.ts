@@ -774,12 +774,20 @@ export async function createLauncher(options: LaunchOptions = {}): Promise<Launc
   }
 }
 
-function installSignalHandlers(session: LauncherSession): () => void {
+function installSignalHandlers(
+  getSession: () => LauncherSession | undefined,
+  queuePending?: (signal: NodeJS.Signals) => void,
+): () => void {
   const signals: NodeJS.Signals[] =
     process.platform === "win32" ? ["SIGINT", "SIGTERM", "SIGBREAK"] : ["SIGINT", "SIGTERM", "SIGHUP"];
   const handlers: Array<{ signal: NodeJS.Signals; handler: () => void }> = [];
   for (const signal of signals) {
     const handler = (): void => {
+      const session = getSession();
+      if (!session) {
+        queuePending?.(signal);
+        return;
+      }
       void session.requestShutdown(signal);
     };
     try {
@@ -950,9 +958,19 @@ export async function runLauncher(options: LaunchOptions = {}): Promise<number> 
   let session: LauncherSession | undefined;
   let cleanupSignals: (() => void) | undefined;
   let cleanupCrash: (() => void) | undefined;
+  let pendingSignal: NodeJS.Signals | undefined;
   const manageHandlers = options.manageProcessHandlers !== false;
 
   try {
+    // Register signal handlers before createLauncher starts listening so a
+    // SIGINT arriving right after /api/health becomes ready cannot hit Node's
+    // default handler and terminate with code=null, signal=SIGINT.
+    if (manageHandlers) {
+      cleanupSignals = installSignalHandlers(
+        () => session,
+        (signal) => { pendingSignal ??= signal; },
+      );
+    }
     session = await createLauncher(options);
     if (session.existing) {
       const port = session.existing.state.port;
@@ -972,8 +990,12 @@ export async function runLauncher(options: LaunchOptions = {}): Promise<number> 
     }
 
     if (manageHandlers) {
-      cleanupSignals = installSignalHandlers(session);
       cleanupCrash = installCrashHandlers(session, options);
+      if (pendingSignal) {
+        const signal = pendingSignal;
+        pendingSignal = undefined;
+        void session.requestShutdown(signal);
+      }
     }
     const code = await session.closed;
     return code;

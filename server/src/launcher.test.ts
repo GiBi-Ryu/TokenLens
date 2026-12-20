@@ -741,7 +741,10 @@ describe("launcher child-process lifecycle", () => {
       restarted.child.kill("SIGINT");
     }
     const restartedExit = await waitForChildExit(restarted);
-    expect(restartedExit.code).toBe(0);
+    expect(
+      restartedExit.code,
+      `restarted child exited with code ${restartedExit.code}, signal ${restartedExit.signal}\nstdout:\n${restarted.stdout()}\nstderr:\n${restarted.stderr()}`,
+    ).toBe(0);
     await waitForPortClosed(port);
     expect(existsSync(path.join(stateDir, "daemon.json"))).toBe(false);
   }, 45_000);
