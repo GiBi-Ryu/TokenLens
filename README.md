@@ -2,61 +2,154 @@
 
 # TokenLens
 
-**Local-first observability for AI coding agents.**
+### Your AI coding agents. One token dashboard.
 
-Monitor token usage, estimate API costs, explore sessions, and inspect agent activity through a clean, private localhost dashboard.
+See token usage, estimated API costs, sessions, and agent activity across your machine — without sending your data anywhere.
 
-[![MIT License](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
-[![Local-First](https://img.shields.io/badge/Architecture-Local--First-2ea44f?style=flat-square)](#safety--privacy)
-[![Zero Telemetry](https://img.shields.io/badge/Telemetry-Zero-2ea44f?style=flat-square)](#safety--privacy)
-[![Node.js](https://img.shields.io/badge/Node.js-22%2B-339933?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
+<p>
+  <a href="https://github.com/GiBi-Ryu/TokenLens/releases/latest"><img src="https://img.shields.io/github/v/release/GiBi-Ryu/TokenLens?style=flat-square&label=latest%20release" alt="Latest release"></a>
+  <a href="https://github.com/GiBi-Ryu/TokenLens/blob/main/LICENSE"><img src="https://img.shields.io/github/license/GiBi-Ryu/TokenLens?style=flat-square" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/local--first-yes-7C9B85?style=flat-square" alt="Local first">
+  <img src="https://img.shields.io/badge/telemetry-zero-7C9B85?style=flat-square" alt="Zero telemetry">
+  <img src="https://img.shields.io/badge/agents-53%20recognized-8B86C9?style=flat-square" alt="53 recognized agents">
+</p>
 
-[Features](#highlights) · [Quick Start](#quick-start) · [Build](#building-tokenlens) · [Launchers](#native-launchers) · [Privacy](#safety--privacy)
+<p>
+  <a href="https://github.com/GiBi-Ryu/TokenLens/releases/latest"><strong>Download TokenLens</strong></a>
+  &nbsp;·&nbsp;
+  <a href="#features">Features</a>
+  &nbsp;·&nbsp;
+  <a href="#get-started">Get started</a>
+  &nbsp;·&nbsp;
+  <a href="#privacy-first-by-design">Privacy</a>
+</p>
 
 </div>
 
 ---
 
-## Overview
+## See it in action
 
-TokenLens is a 100% local-first, zero-telemetry observability dashboard for AI coding agents.
+<!-- Terminal launcher preview — intentionally shown first. -->
+<p align="center">
+  <img src="https://i.ibb.co/0R71Z6Bt/Screenshot-2026-12-20-165304.png" alt="TokenLens terminal launcher" width="100%">
+  <br>
+  <sub>01 / The live terminal launcher</sub>
+</p>
 
-It supports OpenCode, Claude Code, Codex CLI, Gemini CLI, and 50+ other terminal, IDE, and autonomous agents — **53 recognized agents in total**.
+<!-- Web dashboard preview. -->
+<p align="center">
+  <img src="https://i.ibb.co/qYd56hpv/Screenshot-2026-12-20-165410.png" alt="TokenLens web dashboard" width="100%">
+  <br>
+  <sub>02 / The local dashboard</sub>
+</p>
 
-TokenLens reads local session data strictly read-only and presents token usage, estimated API costs, sessions, and replay context through a fast localhost dashboard.
+## What is TokenLens?
 
-No accounts. No cloud synchronization. No telemetry.
+TokenLens is a local-first observability tool for AI coding agents. It scans supported tools' local session data and brings token usage, estimated API value, model activity, projects, and sessions into one dashboard.
 
-## Highlights
+It currently recognizes **53 agents** across terminal, IDE, and autonomous-agent workflows, including tools such as OpenCode, Claude Code, Codex CLI, and Gemini CLI.
 
-- **Live Overview** — Token totals, cache hit rate, estimated API value, daily activity heatmap, and usage breakdowns by model and project.
-- **Sessions Explorer** — Explore individual sessions, inspect replay context, and navigate quickly using `Ctrl+K` command search.
-- **Minimal Settings** — Dark, Light, and System appearance modes, five accent colors, Compact and Comfortable density, tracking toggles, polling configuration, local model pricing, custom pricing overrides, and About.
-- **Native Launchers** — Double-clickable Windows, macOS, and Linux launchers with a live Neofetch-inspired terminal interface.
-- **Live Terminal UI** — Real token usage without artificial caps, live server URL, network information, uptime, and keyboard shortcuts.
-- **Synchronized Shutdown** — Stop TokenLens using `Ctrl+C` in the terminal or the dashboard's **Stop Server** button.
+No account. No cloud dashboard. No telemetry. Just your data, on your machine.
 
-## Preview
+## Features
 
-<!-- Dashboard screenshot: Add your dashboard screenshot here. -->
+| | Feature | What you get |
+|---|---|---|
+| ◫ | **Usage overview** | Token totals, cache hit rate, estimated API value, and daily activity. |
+| ⌘ | **Model + project breakdowns** | See where usage is coming from, grouped by model and project. |
+| ◷ | **Session explorer** | Browse individual sessions and inspect replay context. |
+| ⌕ | **Quick search** | Jump around with the `Ctrl + K` command search. |
+| ◐ | **Personal settings** | Dark, light, or system theme; accent colors; layout density; tracking and polling options. |
+| ▤ | **Pricing controls** | Local model pricing and custom pricing overrides for cost estimates. |
+| >_ | **Live terminal launcher** | A Neofetch-inspired TUI with server status, local URL, uptime, version, and shortcuts. |
+| ↻ | **One clean shutdown** | Stop the server from the terminal or the dashboard. |
 
-<!-- Terminal TUI screenshot: Add your terminal launcher screenshot here. -->
+## Get started
 
----
+The easiest way to use TokenLens is to grab the executable for your operating system. No Node.js installation is needed for the standalone release builds.
 
-## Quick Start
+<a href="https://github.com/GiBi-Ryu/TokenLens/releases/latest"><img src="https://img.shields.io/badge/GET_TOKENLENS-latest_release-8B86C9?style=for-the-badge" alt="Get TokenLens latest release"></a>
 
-### Prerequisites
+### Downloads
 
-- Node.js 22+
-- npm
-- Git
+| Platform | Download | Notes |
+|---|---|---|
+| **Windows** | [`tokenlens-win-x64.exe`](https://github.com/GiBi-Ryu/TokenLens/releases/latest/download/tokenlens-win-x64.exe) | Windows x64 |
+| **macOS** | [`TokenLens-macos-universal.zip`](https://github.com/GiBi-Ryu/TokenLens/releases/latest/download/TokenLens-macos-universal.zip) | Universal app for Apple Silicon and Intel |
+| **Linux** | [`tokenlens-linux-x64.tar.gz`](https://github.com/GiBi-Ryu/TokenLens/releases/latest/download/tokenlens-linux-x64.tar.gz) | Linux x64 |
+| **Linux** | [`tokenlens-linux-arm64.tar.gz`](https://github.com/GiBi-Ryu/TokenLens/releases/latest/download/tokenlens-linux-arm64.tar.gz) | Linux ARM64 |
 
-For native executable builds using Node's Single Executable Applications (SEA), Node.js 25.5+ is required. Node.js 26 is recommended.
+Looking for individual native binaries, previous versions, or checksums? Head to **[all releases](https://github.com/GiBi-Ryu/TokenLens/releases)**. The latest release includes `SHA256SUMS.txt` for verifying downloads.
 
-### Run from Source
+### Run it
 
-Clone the repository and install dependencies:
+<details>
+<summary><strong>Windows</strong></summary>
+
+1. Download `tokenlens-win-x64.exe` from the [latest release](https://github.com/GiBi-Ryu/TokenLens/releases/latest).
+2. Double-click the executable.
+3. The terminal interface starts and the dashboard opens in your default browser.
+
+Windows SmartScreen may warn because the executable is unsigned. Only run it if you trust the source and have verified the download.
+
+</details>
+
+<details>
+<summary><strong>macOS</strong></summary>
+
+1. Download and extract `TokenLens-macos-universal.zip`.
+2. Move `TokenLens.app` to Applications, or run it from Downloads.
+3. Double-click the app. It selects the right build for Intel or Apple Silicon and launches the terminal interface.
+
+The app is ad-hoc signed, not notarized. macOS Gatekeeper may require you to right-click the app and choose **Open** the first time.
+
+</details>
+
+<details>
+<summary><strong>Linux</strong></summary>
+
+1. Download the archive matching your architecture.
+2. Extract it and enter the extracted folder:
+
+   ```bash
+   tar -xzf tokenlens-linux-x64.tar.gz
+   cd tokenlens-linux-x64
+   ```
+
+   For ARM64, use `tokenlens-linux-arm64.tar.gz` and its matching folder name.
+3. Start TokenLens:
+
+   ```bash
+   ./launch-tokenlens.sh
+   ```
+
+   You can also run `./tokenlens launch` from a terminal, or double-click `launch-tokenlens.sh` in a file manager.
+4. Optional: install a desktop/menu shortcut:
+
+   ```bash
+   ./install-desktop-entry.sh
+   ```
+
+</details>
+
+## Using the terminal launcher
+
+The terminal UI stays connected to the local server and shows live status, the dashboard address, network information when available, uptime, version, and token usage.
+
+| Key | Action |
+|---|---|
+| `o` | Open the dashboard in your default browser |
+| `r` | Rescan local agent data |
+| `Ctrl + C` | Stop TokenLens cleanly |
+
+You can also stop it with the **Stop Server** control in the dashboard. Closing the browser tab alone does not stop the server.
+
+## Build from source
+
+Want to inspect the code or build it yourself? TokenLens uses a Node.js workspace setup.
+
+**Requirements:** Node.js 22+ and npm. Native executable builds require Node.js 25.5+; Node.js 26 is recommended.
 
 ```bash
 git clone https://github.com/GiBi-Ryu/TokenLens.git
@@ -70,244 +163,80 @@ Start the development environment:
 npm run dev
 ```
 
-Run tests and type checking:
+Run checks:
 
 ```bash
 npm test
 npm run typecheck
 ```
 
-Create a production build:
+Build the production web app and CLI:
 
 ```bash
 npm run build
 ```
 
-The development command starts the Vite web development server and local API server together.
-
-## Building TokenLens
-
-TokenLens supports both a production web/CLI build and standalone native executables.
-
-### 1. Web + CLI Production Bundle
-
-Build the production frontend and CLI:
-
-```bash
-npm run build
-```
-
-Start the production application:
+Run the production build:
 
 ```bash
 node dist/cli.mjs
 ```
 
-Stop the running server:
-
-```bash
-node dist/cli.mjs stop
-```
-
-### 2. Standalone Native Executables
-
-Build a standalone executable for the current operating system:
+Build a standalone executable for your current operating system:
 
 ```bash
 npm run build:exe
 ```
 
-Package the platform-specific releases:
+Platform-specific packaging instructions and output locations are documented in the **[Native Launcher Guide](docs/LAUNCHER.md)**.
 
-**Linux:**
+## Privacy first, by design
 
-```bash
-node scripts/package-linux.mjs --arch x64
-```
+TokenLens is built to inspect local agent data without taking ownership of it.
 
-**Windows:**
+- **Read-only access** — parsers and database adapters read local session data; they do not modify the source data.
+- **Zero telemetry** — no analytics or usage telemetry is sent to an external service.
+- **Local-first** — session data and application state stay on your machine.
+- **No cloud sync** — TokenLens does not upload your local session data.
+- **Localhost by default** — the server binds to `127.0.0.1` unless you explicitly configure another host.
+- **LAN access is opt-in** — network access requires an explicit host configuration.
 
-```bash
-node scripts/package-windows.mjs --arch x64
-```
-
-**macOS Universal App:**
-
-```bash
-node scripts/package-macos-app.mjs --arm64 <path> --x64 <path>
-```
-
-Replace the macOS paths with the corresponding ARM64 and x64 binaries.
-
-### Windows and WSL Users
-
-Each operating system must build its own native executable. A Windows binary cannot be produced by simply renaming a Linux or WSL executable.
-
-For Windows, macOS, and Linux releases, GitHub Actions can automatically build the supported targets using `v*` release tags.
-
-When switching from WSL to Windows PowerShell, reinstall dependencies cleanly before building:
-
-```powershell
-Remove-Item -Recurse -Force node_modules && npm install
-```
-
----
-
-## Build Output Locations
-
-| Output | Description |
-|---|---|
-| `dist/web/` | Production Vite web UI bundle |
-| `dist/cli.mjs` | Production Node CLI and API server bundle |
-| `dist/executables/tokenlens-win-x64.exe` | Standalone Windows executable |
-| `dist/executables/tokenlens-linux-x64` | Standalone Linux x64 executable |
-| `dist/executables/tokenlens-linux-arm64` | Standalone Linux ARM64 executable |
-| `dist/executables/tokenlens-macos-arm64` | Standalone macOS Apple Silicon executable |
-| `dist/executables/tokenlens-macos-x64` | Standalone macOS Intel executable |
-| `release/tokenlens-linux-x64.tar.gz` | Portable Linux x64 launcher bundle |
-| `release/tokenlens-linux-arm64.tar.gz` | Portable Linux ARM64 launcher bundle |
-| `release/TokenLens.app` | Universal macOS application bundle |
-| `release/TokenLens-macos-universal.zip` | Distributable universal macOS archive |
-| `release/tokenlens-win-x64.exe` | Release-ready Windows executable |
-
-Individual standalone executables include matching `.sha256` checksum files.
-
-Both `dist/` and `release/` are generated build directories and are not committed to the repository.
-
----
-
-## Native Launchers
-
-TokenLens includes native launchers designed to provide a consistent experience across operating systems.
-
-| Platform | Launcher | Architecture |
-|---|---|---|
-| Windows | `tokenlens-win-x64.exe` | x64 |
-| macOS | `TokenLens.app` | Universal ARM64 + Intel |
-| Linux | `tokenlens-linux-x64.tar.gz` | x64 |
-| Linux | `tokenlens-linux-arm64.tar.gz` | ARM64 |
-
-### Windows
-
-1. Download `tokenlens-win-x64.exe`.
-2. Double-click the executable.
-3. The terminal interface starts and the local dashboard opens in your default browser.
-
-Windows SmartScreen may display a warning because the standalone executable is unsigned.
-
-### macOS
-
-1. Download `TokenLens-macos-universal.zip`.
-2. Extract the archive.
-3. Move `TokenLens.app` into Applications.
-4. Double-click the application.
-
-The universal bundle automatically selects the correct architecture for Intel and Apple Silicon Macs.
-
-The application is ad-hoc signed, not notarized. Gatekeeper may require manual approval.
-
-### Linux
-
-1. Download the archive matching your architecture.
-2. Extract the archive.
-3. Double-click `launch-tokenlens.sh` or launch it from a terminal.
-
-The package includes a desktop entry and an optional desktop installer for application-menu integration.
-
-### Terminal Interface
-
-The native launcher features a minimal, Neofetch-inspired terminal interface.
-
-It displays:
-
-- TokenLens ASCII branding.
-- Live server status.
-- Actual localhost address.
-- Network access address when available.
-- Real token usage with no artificial maximum or percentage.
-- Server uptime.
-- Application version.
-- Interactive keyboard shortcuts.
-
-Keyboard shortcuts:
-
-| Key | Action |
-|---|---|
-| `o` | Open the dashboard in your default browser |
-| `r` | Rescan local agent data |
-| `Ctrl+C` | Stop TokenLens gracefully |
-
-For complete launcher instructions, architecture details, troubleshooting, and release information, see **[docs/LAUNCHER.md](docs/LAUNCHER.md)**.
-
----
-
-## Server Lifecycle
-
-TokenLens manages its server and terminal launcher through a synchronized lifecycle.
-
-There are two ways to stop the application:
-
-**Terminal shutdown**
-
-Press `Ctrl+C` while the launcher is running.
-
-**Dashboard shutdown**
-
-Use the **Stop Server** button in the dashboard navbar.
-
-Both methods gracefully shut down the application, close active services, release the occupied port, and clean up resources.
-
-Closing the browser tab does not stop TokenLens. The server continues running until explicitly stopped.
-
----
-
-## Safety & Privacy
-
-Privacy is a core design principle of TokenLens.
-
-- **Read-only access:** All source parsers and database adapters operate strictly read-only.
-- **Zero telemetry:** No analytics, usage tracking, or telemetry sent to external services.
-- **Local-first:** Session data and application state remain on the user's machine.
-- **No cloud synchronization:** TokenLens does not upload local session data.
-- **Loopback by default:** The server binds to `127.0.0.1` by default.
-- **Optional LAN access:** Network access requires an explicit host configuration.
-- **Authenticated shutdown:** Shutdown requests are loopback-only and protected by a per-session token or the same-origin dashboard header.
-
-LAN access can be explicitly enabled:
+To intentionally expose the server on your local network when running the built CLI:
 
 ```bash
 node dist/cli.mjs --host 0.0.0.0
 ```
 
-Remote LAN clients cannot use the authenticated local shutdown control.
-
----
+Only enable network access on a network you trust.
 
 ## Documentation
 
-| Document | Description |
-|---|---|
-| [Launcher Guide](docs/LAUNCHER.md) | Native builds, installation, keyboard shortcuts, shutdown, and troubleshooting |
-| [Design System](design_system.md) | UI design references and visual system |
-| [Design Documentation](DESIGN.md) | Project design documentation |
-| [Agent Instructions](AGENTS.md) | Development and repository instructions |
+- [Native Launcher Guide](docs/LAUNCHER.md) — installation, builds, shortcuts, and troubleshooting.
+- [Design System](design_system.md) — interface foundations and design tokens.
+- [Design Documentation](DESIGN.md) — project design notes.
+- [Agent Instructions](AGENTS.md) — repository development guidance.
 
----
+## Contributing
+
+Issues, bug reports, and pull requests are welcome. For code changes, run the test suite and type checks before submitting:
+
+```bash
+npm test
+npm run typecheck
+```
 
 ## License
 
-TokenLens is released under the [MIT License](LICENSE).
-
-You are free to use, modify, distribute, and contribute to the project under the terms of the license.
+TokenLens is open source under the [MIT License](LICENSE).
 
 ---
 
 <div align="center">
 
-**TokenLens**
+**Built for the agent-heavy workflow.**
 
-Visualize · Monitor · Optimize
+[GitHub](https://github.com/GiBi-Ryu/TokenLens) · [Releases](https://github.com/GiBi-Ryu/TokenLens/releases) · [Issues](https://github.com/GiBi-Ryu/TokenLens/issues)
 
-[GitHub Repository](https://github.com/GiBi-Ryu/TokenLens) · [MIT License](LICENSE)
+<sub>Visualize · Monitor · Optimize</sub>
 
 </div>
